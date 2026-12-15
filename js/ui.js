@@ -9,6 +9,7 @@
   let lastGame = null;
   let live = null;          // {game, result} 上一场（含事件）
   let trade = { team: null, outA: [], outB: [] };
+  let shopOffers = [];
   let draft = null;
   let faFilter = '';
   let replay = { idx: 0, playing: false, timer: null, events: [], home: null, away: null };
@@ -387,6 +388,7 @@
       items = [
         ['fast3', '推进 3 天', '结算报价谈判'],
         ['fastWeek', '推进 1 周', '7 天'],
+        ['startSeason', '🚀 开启新赛季', '结束休赛期'],
       ];
     }
     menu.innerHTML = items.map(([act, label, hint]) =>
@@ -403,10 +405,17 @@
       ['stats', '数据'], ['trade', '交易'], ['fa', '自由市场'], ['draft', '选秀'], ['staff', '制服组'], ['history', '历史'],
     ];
     $('#nav').innerHTML = nav.map(([k, n]) => `<button data-act="view" data-view="${k}" class="${view === k ? 'on' : ''}">${n}</button>`).join('');
+    if (view === 'draft') draftAuto();
     $('#datebox').innerHTML = `<b>${state.date}</b><span>${state.season - 1}-${String(state.season).slice(2)} 赛季 · ${phaseName[state.phase]}${state.phase === 'offseason' && state.off ? ' · ' + (state.off.step === 'draft' ? '选秀' : '自由市场') : ''}</span>`;
-    const hideAdv = state.phase === 'offseason' && state.off && state.off.step === 'draft';
+    const isOffDraft = state.phase === 'offseason' && state.off && state.off.step === 'draft';
     const advGroup = document.getElementById('advGroup');
-    if (advGroup) advGroup.style.display = hideAdv ? 'none' : '';
+    const advBtn = document.getElementById('advance');
+    const fastBtn = document.getElementById('btnFastMenu');
+    if (advGroup) advGroup.style.display = '';
+    if (advBtn) {
+      advBtn.innerHTML = isOffDraft ? '前往选秀大会 →' : '推进一天<kbd>空格</kbd>';
+    }
+    if (fastBtn) fastBtn.style.display = isOffDraft ? 'none' : '';
     renderFastMenu();
     document.getElementById('btnSave').style.display = '';
     document.getElementById('btnMenu').style.display = '';
@@ -415,7 +424,6 @@
       dashboard: viewDashboard, roster: viewRoster, schedule: viewSchedule, standings: viewStandings,
       stats: viewStats, playoff: viewPlayoff, trade: viewTrade, fa: viewFA, draft: viewDraft, staff: viewStaff, history: viewHistory, game: viewGame, live: viewLive,
     };
-    if (view === 'draft') draftAuto();
     $('#app').innerHTML = (screens[view] || viewDashboard)();
   }
 
@@ -439,6 +447,9 @@
 
     const capPct = clamp((pay / CAP.tax) * 100, 0, 100);
     const taxPct = clamp((CAP.tax / CAP.tax) * 100, 0, 100);
+    const isOff = state.phase === 'offseason';
+    const offStep = isOff && state.off ? state.off.step : null;
+    const myNegos = (state.nego || []).filter((n) => n.team === t.abbr).length;
 
     return `
     <div class="hero">
@@ -447,24 +458,32 @@
           <div class="lg">
             <img src="assets/logos/${t.abbr}.png">
             <div style="min-width:0">
-              <div class="vs">${ng ? (ng.home === t.abbr ? '主场迎战' : '客场挑战') : po ? '季后赛' : '——'}</div>
-              <h2>${ng ? `${ng.home === t.abbr ? 'vs ' : '@ '}${opponents(ng)}` : po ? `vs ${zt(po.a === t.abbr ? po.b : po.a)}` : (state.phase === 'playoffs' ? '季后赛进行中' : '赛季结束')}</h2>
-              <div class="muted small">${ng ? `今天 ${state.date} · 下一场 ${ng.date}${ng.date === state.date ? '（就是今天）' : `（${L.diffDays(state.date, ng.date)} 天后）`} · 本季第 ${seasonSeries(ng)} 次交手` : po ? `系列赛 ${po.wa}-${po.wb} · ${po.best === 1 ? '一场定胜负' : '七场四胜'}` : `今天 ${state.date}`}</div>
+              <div class="vs">${ng ? (ng.home === t.abbr ? '主场迎战' : '客场挑战') : po ? '季后赛' : isOff ? (offStep === 'draft' ? '休赛期 · 第 1 步 / 共 3 步' : '休赛期 · 第 2 步 / 共 3 步') : '——'}</div>
+              <h2>${ng ? `${ng.home === t.abbr ? 'vs ' : '@ '}${opponents(ng)}` : po ? `vs ${zt(po.a === t.abbr ? po.b : po.a)}` : isOff ? (offStep === 'draft' ? '休赛期选秀大会' : '自由市场与阵容调整') : (state.phase === 'playoffs' ? '季后赛进行中' : '赛季结束')}</h2>
+              <div class="muted small">${ng ? `今天 ${state.date} · 下一场 ${ng.date}${ng.date === state.date ? '（就是今天）' : `（${L.diffDays(state.date, ng.date)} 天后）`} · 本季第 ${seasonSeries(ng)} 次交手` : po ? `系列赛 ${po.wa}-${po.wb} · ${po.best === 1 ? '一场定胜负' : '七场四胜'}` : isOff ? (offStep === 'draft' ? `今天 ${state.date} · 请先完成选秀大会，再进入自由市场` : `今天 ${state.date} · 自由市场开放中${myNegos ? `（${myNegos} 份报价谈判中）` : ''}，准备就绪后点击「开启新赛季」`) : `今天 ${state.date}`}</div>
             </div>
             ${(ng || po) ? `<img src="assets/logos/${ng ? (ng.home === t.abbr ? ng.away : ng.home) : (po.a === t.abbr ? po.b : po.a)}.png" style="margin-left:auto">` : ''}
           </div>
-          <div class="statline">
+          ${isOff ? `<div class="offsteps" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;font-size:12px">
+            <span class="pill ${offStep === 'draft' ? 'b' : 'g'}">${offStep === 'draft' ? '● ' : '✓ '}① 选秀大会</span>
+            <span class="muted">→</span>
+            <span class="pill ${offStep === 'fa' ? 'b' : ''}">${offStep === 'fa' ? '● ' : ''}② 自由市场 & 交易</span>
+            <span class="muted">→</span>
+            <span class="pill">③ 开启新赛季</span>
+          </div>` : `<div class="statline">
             <div>战绩<b>${t.wins}-${t.losses}</b></div>
             <div>${t.conf === 'East' ? '东部' : '西部'}排名<b>${seed || '-'}</b></div>
             <div>场均净胜<b>${t.wins + t.losses ? ((t.pf - t.pa) / (t.wins + t.losses)).toFixed(1) : '0.0'}</b></div>
             <div>连续<b>${t.streak > 0 ? '胜 ' + t.streak : t.streak < 0 ? '负 ' + Math.abs(t.streak) : '-'}</b></div>
-          </div>
-          <div style="margin-top:14px" class="row">
+          </div>`}
+          <div class="row" style="margin-top:14px;gap:8px;flex-wrap:wrap">
             ${ng ? `<button class="btn sm primary" data-act="liveGame">进场观看：自己换人</button>` : ''}
             ${ng ? `<button class="btn sm ghost" data-act="jumpGame">推进到下一场</button>` : ''}
             ${!ng && po ? `<button class="btn sm primary" data-act="livePlayoff">季后赛进场执教</button>` : ''}
             ${!ng && po ? `<button class="btn sm ghost" data-act="fastNextPlayoff">推进到下场季后赛</button>` : ''}
-            ${lastGame ? `<button class="btn sm ghost" data-act="view" data-view="game">上一场：${lastGame.game.hs}-${lastGame.game.as} 查看 →</button>` : ''}
+            ${isOff && offStep === 'draft' ? `<button class="btn sm primary" data-act="view" data-view="draft">🎯 前往选秀大会 →</button><button class="btn sm ghost" data-act="view" data-view="history">📖 查看上季故事</button>` : ''}
+            ${isOff && offStep === 'fa' ? `<button class="btn sm primary" data-act="startSeason">🚀 开启新赛季 →</button><button class="btn sm" data-act="view" data-view="fa">✍️ 自由市场${myNegos ? ` (${myNegos})` : ''}</button><button class="btn sm ghost" data-act="view" data-view="trade">🔄 休赛期交易</button><button class="btn sm ghost" data-act="view" data-view="history">📖 上季故事</button>` : ''}
+            ${!isOff && lastGame ? `<button class="btn sm ghost" data-act="view" data-view="game">上一场：${lastGame.game.hs}-${lastGame.game.as} 查看 →</button>` : ''}
           </div>
         </div>
         <div class="card" style="margin-top:14px">
@@ -509,7 +528,7 @@
         <h3>联盟得分榜</h3>
         <table><thead><tr><th>球员</th><th>球队</th><th class="num">场均</th><th class="num">篮板</th><th class="num">助攻</th></tr></thead><tbody>
         ${leaders.map((p) => `<tr class="click" data-act="player" data-id="${p.id}">
-          <td>${esc(zn(p))}</td><td class="muted">${zts(p.team)}</td>
+          <td>${esc(zn(p))}</td><td class="muted">${p.team ? zts(p.team) : '自由'}</td>
           <td class="num"><b>${(p.st.pts / p.st.gp).toFixed(1)}</b></td>
           <td class="num">${(p.st.reb / p.st.gp).toFixed(1)}</td>
           <td class="num">${(p.st.ast / p.st.gp).toFixed(1)}</td></tr>`).join('')}
@@ -526,13 +545,19 @@
       .sort((a, b) => b.fatigue - a.fatigue);
     const unhappy = roster.filter((p) => p.tradeRequest);
     const lowMorale = roster.filter((p) => (p.morale || 70) < 45 && !p.tradeRequest);
-    if (!tired.length && !unhappy.length && !lowMorale.length) return '';
+    const frictions = window.Condition && window.Condition.activeFrictions ? window.Condition.activeFrictions(state, t.abbr) : [];
+    if (!tired.length && !unhappy.length && !lowMorale.length && !frictions.length) return '';
     return `<div class="card" style="margin-top:14px;border-color:#5a3a1c">
       <h3 style="color:var(--gold)">需要处理</h3>
+      ${frictions.map((f) => `<div class="row" style="justify-content:space-between;padding:4px 0;font-size:12px;gap:8px">
+        <span style="color:var(--loss)">⚡ 更衣室摩擦：<b>${esc(zn(f.a))}</b> 与 <b>${esc(zn(f.b))}</b> 存在矛盾${f.days ? `（持续 ${f.days} 天）` : ''}</span>
+        <button class="btn sm" data-act="mediate" data-id="${f.a.id}">🤝 组织调解</button></div>`).join('')}
       ${tired.map((p) => `<div class="row" style="justify-content:space-between;padding:3px 0;font-size:12px">
         <span>${esc(zn(p))} 疲劳 <b class="mono" style="color:var(--loss)">${(p.fatigue || 0).toFixed(0)}</b>，建议上限 ${Core.capacityOf(p).toFixed(0)} 分钟</span>
         <button class="btn sm" data-act="rest" data-id="${p.id}">本轮轮休</button></div>`).join('')}
-      ${unhappy.map((p) => `<div class="tiny" style="color:var(--loss);padding:2px 0">${esc(zn(p))} 已公开申请交易（士气 ${p.morale}）</div>`).join('')}
+      ${unhappy.map((p) => `<div class="row" style="justify-content:space-between;padding:2px 0;font-size:12px">
+        <span style="color:var(--loss)">${esc(zn(p))} 已公开申请交易（士气 ${p.morale}）</span>
+        <button class="btn sm ghost" data-act="talk" data-id="${p.id}">谈话</button></div>`).join('')}
       ${lowMorale.map((p) => `<div class="tiny" style="color:var(--gold);padding:2px 0">${esc(zn(p))} 士气偏低（${p.morale}）：${p.moraleParts && p.moraleParts.minSat < -0.3 ? '上场时间不足' : p.moraleParts && p.moraleParts.usgSat < -0.3 ? '球权太少' : '状态或战绩不佳'}</div>`).join('')}
     </div>`;
   }
@@ -590,6 +615,7 @@
     const avgFat = roster.length ? roster.reduce((a, p) => a + (p.fatigue || 0), 0) / roster.length : 0;
     const over = Math.abs(planned - 240) > 1.5;
     const room = window.Condition && window.Condition.roomProfile ? window.Condition.roomProfile(roster) : null;
+    const frictions = window.Condition && window.Condition.activeFrictions ? window.Condition.activeFrictions(state, t.abbr) : [];
 
     return `
     <div class="card" style="margin-bottom:14px">
@@ -604,6 +630,12 @@
         </div>
       </div>
       ${room ? `<div class="tiny muted" style="margin-top:6px">性格结构：领袖 ${room.leaders.length} 人 · 团队润滑 ${room.glues.length} 人 · 刺头 ${room.divas.length} 人${room.mentors.length ? ` · 导师老将 ${room.mentors.length} 人（22 岁以下新秀成长 +12%）` : ''}</div>` : ''}
+      ${frictions.length ? `<div style="margin-top:8px;padding:8px 10px;border-radius:9px;background:#ff547014;border:1px solid #ff54703a">
+        ${frictions.map((f) => `<div class="row" style="justify-content:space-between;gap:8px;font-size:12px;padding:2px 0">
+          <span style="color:var(--loss)">⚡ <b>${esc(zn(f.a))}</b> 与 <b>${esc(zn(f.b))}</b> 发生更衣室摩擦 · 可组织调解会谈（领袖/连胜加成）、调整轮换或交易拆队</span>
+          <button class="btn sm" data-act="mediate" data-id="${f.a.id}">🤝 组织调解</button>
+        </div>`).join('')}
+      </div>` : ''}
       ${over ? '<div class="tiny" style="color:var(--loss);margin-top:6px">分钟总数不等于 240，系统会按比例缩放。建议补足或削减。</div>' : ''}
     </div>
     <div class="card">
@@ -822,7 +854,7 @@
           ${rows.slice().sort((a, b) => fn(b) - fn(a)).slice(0, 8).map((p, i) => `
             <tr class="click" data-act="player" data-id="${p.id}">
               <td class="num muted" style="width:24px">${i + 1}</td>
-              <td>${esc(zn(p))}</td><td class="muted tiny">${p.team}</td>
+              <td>${esc(zn(p))}</td><td class="muted tiny">${p.team ? zts(p.team) : '自由'}</td>
               <td class="num"><b>${fmt(fn(p))}</b></td>
             </tr>`).join('')}
         </tbody></table></div>`).join('')}
@@ -878,8 +910,12 @@
         </div>
         <div class="card" style="background:#0e1522">
           <h3>你得到</h3>
-          ${o.give.map((g) => `<div class="row" style="justify-content:space-between;border-bottom:1px solid #ffffff08;padding:3px 0">
-            <span>${esc(zn(g.name))}</span><span class="mono small muted">${g.kind === 'pick' ? '选秀权' : `${ov(g)} · ${fmtM(g.salary)}`}</span></div>`).join('')}
+          ${o.give.map((g) => {
+            const gp = g.kind === 'player' ? byId(g.id) : null;
+            return `<div class="row" style="justify-content:space-between;border-bottom:1px solid #ffffff08;padding:4px 0;gap:8px">
+            <span><b>${esc(zn(g.name))}</b>${gp ? ` <span class="pos">${gp.pos}</span><span class="tiny muted">${gp.age}岁 · 潜${pt(gp)}</span>` : ''}</span>
+            <span class="mono small muted" style="white-space:nowrap">${g.kind === 'pick' ? '选秀权' : `${ov(g)} · ${fmtM(g.salary)}/${(gp && gp.years) || 1}年`}</span></div>`;
+          }).join('')}
         </div>
       </div>
       <div class="row" style="justify-content:space-between;margin-top:16px">
@@ -898,9 +934,45 @@
     return list.map((x) => ({ kind: 'tpe', id: x.id, amount: x.amount, name: '', salary: 0, expires: x.expires }));
   }
 
+  function showShopModal(offers) {
+    shopOffers = offers || [];
+    const blocked = O.tradeBlocked(state);
+    $('#modal').classList.remove('hidden');
+    $('#modal').innerHTML = `<div class="box" style="max-width:660px">
+      <button class="x" data-act="closeModal">×</button>
+      <h2 style="margin:0 0 4px">全联盟询价结果 · ${shopOffers.length} 份报价</h2>
+      <div class="muted small">我方筹码：${trade.outA.map((x) => esc(x.kind === 'player' ? zn(x.name) : x.name)).join(' + ')}（以下方案均已通过薪资配平且对方愿意成交）</div>
+      <div style="margin-top:14px;display:flex;flex-direction:column;gap:8px;max-height:420px;overflow-y:auto">
+        ${shopOffers.map((o, idx) => `<div class="card" style="background:#0e1522;padding:12px">
+          <div class="row" style="justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div class="row" style="gap:8px;min-width:0">
+              <img src="assets/logos/${o.teamB}.png" style="width:24px;height:24px;object-fit:contain">
+              <div>
+                <div class="small"><b>${zt(o.teamB)}</b> <span class="pill b">${esc(o.tag)}</span></div>
+                <div class="tiny muted" style="margin-top:3px">你将获得：${o.outB.map((x) => {
+                  if (x.kind !== 'player') return `<b>${esc(x.name)}</b>`;
+                  const xp = byId(x.id);
+                  const meta = xp ? `${xp.pos} · ${xp.age}岁 · 能力${ov(xp)}/潜${pt(xp)} · ${fmtM(xp.salary)}/${xp.years || 1}年` : `${ov(x)} · ${fmtM(x.salary)}`;
+                  return `<b>${esc(zn(x.name))}</b> (${meta})`;
+                }).join(' + ')}</div>
+              </div>
+            </div>
+            <div class="row" style="gap:6px;flex:none">
+              <button class="btn sm ghost" data-act="shopPick" data-i="${idx}">填入交易栏</button>
+              <button class="btn sm primary" data-act="shopExec" data-i="${idx}" ${blocked ? 'disabled' : ''}>立即成交</button>
+            </div>
+          </div>
+        </div>`).join('')}
+      </div>
+    </div>`;
+  }
+
   function viewTrade() {
     const t = my();
-    const other = trade.team || Object.keys(state.teams).find((x) => x !== t.abbr);
+    if (!trade.team || trade.team === t.abbr || !state.teams[trade.team]) {
+      trade.team = Object.keys(state.teams).find((x) => x !== t.abbr);
+    }
+    const other = trade.team;
     const mine = players(t.abbr).sort((a, b) => b.ovr - a.ovr);
     const theirs = players(other).sort((a, b) => b.ovr - a.ovr);
     const pickList = (abbr) => state.picks.filter((p) => p.owner === abbr && !p.used).sort((a, b) => a.year - b.year || a.round - b.round).slice(0, 8);
@@ -916,12 +988,21 @@
     };
     const side = (list, cb) => list.map((item) => {
       const x = item.kind ? item
-        : item.round ? { kind: 'pick', id: item.id, year: item.year, round: item.round }
+        : item.round ? { kind: 'pick', id: item.id, year: item.year, round: item.round, name: `${item.year} ${item.orig} ${item.round === 1 ? '首轮' : '次轮'}` }
         : { kind: 'player', id: item.id, name: item.name, ovr: item.ovr, salary: item.salary };
       const on = trade[cb].some((y) => y.kind === x.kind && y.id === x.id);
+      if (x.kind === 'player') {
+        const ppg = item.st && item.st.gp ? ` · ${(item.st.pts / item.st.gp).toFixed(1)}分` : '';
+        return `<div class="chip ${on ? 'on' : ''}" data-act="toggle" data-side="${cb}" data-kind="player" data-id="${x.id}" data-name="${esc(x.name || '')}" data-salary="${x.salary || 0}" data-amount="0">
+          <span class="ovr ${ovrCls(ov(item))}" style="min-width:20px;flex:none">${ov(item)}</span>
+          <span class="pos" style="flex:none">${item.pos}</span>
+          <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><b>${esc(zn(item.name))}</b> <span class="tiny muted">${item.age}岁 · 潜${pt(item)}${ppg}</span>${item.injDays > 0 ? ' <span class="pill r" style="padding:0 5px">伤</span>' : ''}${item.tradeRequest ? ' <span class="pill o" style="padding:0 5px">申交</span>' : ''}</span>
+          <span class="mono tiny muted" style="margin-left:auto;white-space:nowrap;flex:none">${fmtM(item.salary)}/${item.years || 1}年</span>
+          <button class="btn sm ghost" data-act="player" data-id="${item.id}" title="查看球员详情" style="padding:1px 6px;font-size:11px;line-height:1.3;flex:none">详</button>
+        </div>`;
+      }
       return `<div class="chip ${on ? 'on' : ''}" data-act="toggle" data-side="${cb}" data-kind="${x.kind}" data-id="${x.id}" data-name="${esc(x.name || '')}" data-salary="${x.salary || 0}" data-amount="${x.amount || 0}">
-        <span>${x.kind === 'player' ? `<b>${ov(x)}</b> ${esc(zn(x.name))}` : assetLabel(x)}</span>
-        <span class="muted" style="margin-left:auto">${x.kind === 'player' ? fmtM(x.salary) : ''}</span>
+        <span>${assetLabel(x)}</span>
       </div>`;
     }).join('');
 
@@ -929,8 +1010,13 @@
 
     const blocked = O.tradeBlocked(state);
     return `${deadlineCard()}${offersCard()}<div class="card">
-      <div class="row" style="justify-content:space-between">
-        <h3 style="margin:0">交易构建器</h3>
+      <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:10px">
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <h3 style="margin:0">交易构建器</h3>
+          <button class="btn sm" data-act="tradeAuto" ${blocked ? 'disabled' : ''} title="保留已选筹码，自动补齐薪资与价值让对方接受">⚡ 自动配平</button>
+          <button class="btn sm" data-act="tradeShop" ${blocked ? 'disabled' : ''} title="拿着左侧选中的筹码向全联盟 29 队询价">🔍 全联盟询价</button>
+          <button class="btn sm ghost" data-act="tradeRandom" ${blocked ? 'disabled' : ''} title="随机生成一笔合法且对方愿意成交的交易提案">🎲 随机交易提案</button>
+        </div>
         <div class="row">
           <span class="muted small">交易对象</span>
           <select class="sel" data-act="tradeTeam">
@@ -938,7 +1024,8 @@
           </select>
         </div>
       </div>
-      <div class="splitcol" style="margin-top:14px">
+      <div class="tiny muted" style="margin-top:6px">快捷操作：选中目标球员点「自动配平」一键凑齐薪资与筹码；选中我方球员点「全联盟询价」货比三家；没思路直接点「随机交易提案」。</div>
+      <div class="splitcol" style="margin-top:12px">
         <div>
           <div class="row" style="justify-content:space-between;margin-bottom:6px">
             <b>${zt(t.abbr)}</b><span class="mono small muted">送出 ${fmtM(trade.outA.reduce((a, x) => a + (x.salary || 0), 0))} · 接回 ${fmtM(trade.outB.reduce((a, x) => a + (x.salary || 0), 0))}</span>
@@ -958,7 +1045,7 @@
           <div class="tradecol scroll" style="max-height:120px">${side(pickList(other), 'outB')}</div>
         </div>
       </div>
-      <div class="row" style="margin-top:16px;justify-content:space-between;align-items:flex-end">
+      <div class="row" style="margin-top:16px;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:10px">
         <div class="small">${evalOut ? `<span class="pill ${evalOut.accept ? 'g' : 'r'}">${evalOut.msg}</span> <span class="muted mono">价值比 ${evalOut.ratio === 99 ? '-' : evalOut.ratio.toFixed(2)}</span>` : '<span class="muted">选择交易对象</span>'}</div>
         <div class="row">
           <button class="btn sm ghost" data-act="clearTrade">清空</button>
@@ -2221,7 +2308,7 @@
            ${p.draftSlot ? `<span class="pill" style="margin-left:4px">${p.draftYear || ''} 第 ${p.draftSlot} 顺位</span>` : ''}
            ${p.injDays > 0 ? `<span class="pill ${Injury.isOut(p) ? 'r' : 'o'}">${Injury.label(p)}</span>` : ''}</div>
           ${window.Condition && window.Condition.traitOf ? `<div class="tiny muted" style="margin-top:4px">${esc(window.Condition.traitOf(p).desc)}</div>` : ''}
-          ${p.frictionWith ? `<div class="tiny" style="margin-top:3px;color:var(--loss)">更衣室关系：与 ${esc(zn(p.frictionWith))} 近期存在摩擦（建议对话安抚或调整阵容）</div>` : ''}
+          ${p.frictionWith ? `<div class="tiny row" style="margin-top:4px;gap:8px;color:var(--loss)"><span>⚡ 更衣室关系：与 ${esc(zn(p.frictionWith))} 近期存在摩擦</span>${p.team === state.userTeam ? `<button class="btn sm" style="padding:2px 8px" data-act="mediate" data-id="${p.id}">🤝 组织调解</button>` : ''}</div>` : ''}
           ${p.mentorName ? `<div class="tiny" style="margin-top:3px;color:var(--win)">老带新：近期受到 ${esc(zn(p.mentorName))} 指导加练（成长效率提升）</div>` : ''}
           ${p.injDays > 0 && p.injury ? `<div class="tiny" style="margin-top:4px;color:${Injury.isOut(p) ? 'var(--loss)' : 'var(--accent)'}">
              ${Injury.isOut(p) ? '无法出战' : `带伤出战：能力约 ${Math.round((1 - Injury.effMul(p)) * 100)}% 折扣`}
@@ -2302,14 +2389,18 @@
     const gate = O.canTalk(state, p);
     const planMin = O.promisePlan(state, p, 'minutes');
     const planUsg = O.promisePlan(state, p, 'usage');
-    const opt = (type, title, desc, ok) => `<button class="btn" data-act="talkDo" data-id="${p.id}" data-type="${type}" ${ok ? '' : 'disabled'}
+    const opt = (type, title, desc, ok, hi) => `<button class="btn ${hi ? 'primary' : ''}" data-act="talkDo" data-id="${p.id}" data-type="${type}" ${ok ? '' : 'disabled'}
       style="display:block;width:100%;text-align:left;margin-bottom:8px;padding:10px 12px">
-      <b>${title}</b><div class="tiny muted" style="margin-top:3px">${desc}</div></button>`;
+      <b>${title}</b><div class="tiny ${hi ? '' : 'muted'}" style="margin-top:3px;opacity:${hi ? '0.9' : '1'}">${desc}</div></button>`;
+    const medWait = p.lastMediate ? Math.max(0, 5 - L.diffDays(p.lastMediate, state.date)) : 0;
     $('#modal').classList.remove('hidden');
     $('#modal').innerHTML = `<div class="box" style="max-width:520px">
       <button class="x" data-act="closeModal">×</button>
       <h2 style="margin:0">与 ${esc(zn(p))} 谈话</h2>
       <div class="muted small" style="margin:6px 0 14px">士气 ${p.morale == null ? 70 : p.morale} · ${p.promise ? `已有承诺：${p.promise.label}（${p.promise.until} 前）` : p.lastTalk ? `上次谈话 ${p.lastTalk}` : '还没谈过'}</div>
+      ${p.frictionWith ? opt('mediate', `🤝 组织调解会谈（化解与 ${esc(zn(p.frictionWith))} 的摩擦）`,
+        medWait > 0 ? `刚调解过，${medWait} 天后可再次组织会谈。` : '把两人叫到办公室当面沟通。队内有「更衣室领袖」/「团队至上」老将成功率更高；成功后双方士气 +5 并解除摩擦。',
+        medWait === 0, true) : ''}
       ${gate.ok ? '' : `<div class="pill r" style="margin-bottom:10px">${gate.msg}</div>`}
       ${opt('soothe', '安抚情绪', '立刻提振士气，越不满效果越大。不附加承诺，10 天后可再谈。', gate.ok)}
       ${opt('minutes', '承诺上场时间', `目标 ${planMin.label}，20 天内达成则士气 +10、信任提升；做不到 −12 并可能申请交易。`, gate.ok)}
@@ -2370,6 +2461,20 @@
       return;
     }
     if (act === 'closeModal') { $('#modal').classList.add('hidden'); return; }
+    if (act === 'mediate') {
+      const r = O.mediateFriction(state, el.dataset.id);
+      if (!r.ok) { toast(r.msg, 'err'); return; }
+      save();
+      $('#modal').classList.remove('hidden');
+      $('#modal').innerHTML = `<div class="box" style="max-width:460px">
+        <button class="x" data-act="closeModal">×</button>
+        <h2 style="margin:0">${r.resolved ? '🤝 调解成功' : '⏳ 调解进展'}</h2>
+        <div style="margin-top:10px;line-height:1.7">${esc(localizeText(r.msg))}</div>
+        <div class="row" style="justify-content:flex-end;margin-top:16px"><button class="btn primary" data-act="closeModal">知道了</button></div>
+      </div>`;
+      render();
+      return;
+    }
     if (act === 'talk') return showTalk(el.dataset.id);
     if (act === 'talkDo') {
       const r = O.talk(state, el.dataset.id, el.dataset.type);
@@ -2378,7 +2483,7 @@
       $('#modal').innerHTML = `<div class="box" style="max-width:460px">
         <button class="x" data-act="closeModal">×</button>
         <h2 style="margin:0">谈话结果</h2>
-        <div style="margin-top:10px;line-height:1.7">${esc(r.msg)}</div>
+        <div style="margin-top:10px;line-height:1.7">${esc(localizeText(r.msg))}</div>
         <div class="row" style="justify-content:flex-end;margin-top:16px"><button class="btn primary" data-act="closeModal">知道了</button></div>
       </div>`;
       render();
@@ -2529,6 +2634,52 @@
       return render();
     }
     if (act === 'clearTrade') { trade.outA = []; trade.outB = []; return render(); }
+    if (act === 'tradeAuto') {
+      const r = O.autoBalanceTrade(state, state.userTeam, trade.team, trade.outA, trade.outB);
+      if (r.outA) trade.outA = r.outA;
+      if (r.outB) trade.outB = r.outB;
+      render();
+      toast(r.msg, r.ok ? '' : 'err');
+      return;
+    }
+    if (act === 'tradeShop') {
+      const r = O.shopAssets(state, state.userTeam, trade.outA);
+      if (!r.ok) { toast(r.msg, 'err'); return; }
+      showShopModal(r.offers);
+      return;
+    }
+    if (act === 'tradeRandom') {
+      const r = O.randomTradeIdea(state, state.userTeam);
+      if (!r.ok) { toast(r.msg, 'err'); return; }
+      trade.team = r.teamB;
+      trade.outA = r.outA;
+      trade.outB = r.outB;
+      render();
+      toast(localizeText(r.msg));
+      return;
+    }
+    if (act === 'shopPick') {
+      const o = shopOffers[Number(el.dataset.i)];
+      if (!o) return;
+      trade.team = o.teamB;
+      trade.outA = o.outA.map((x) => ({ ...x }));
+      trade.outB = o.outB.map((x) => ({ ...x }));
+      $('#modal').classList.add('hidden');
+      render();
+      toast(`已填入与 ${zt(o.teamB)} 的交易方案`);
+      return;
+    }
+    if (act === 'shopExec') {
+      const o = shopOffers[Number(el.dataset.i)];
+      if (!o) return;
+      const r = O.executeTrade(state, state.userTeam, o.teamB, o.outA, o.outB);
+      if (!r.ok) { toast(r.msg, 'err'); return; }
+      trade.outA = []; trade.outB = [];
+      $('#modal').classList.add('hidden');
+      save(); render();
+      toast(`已与 ${zt(o.teamB)} 完成交易！`);
+      return;
+    }
     if (act === 'review') return showReview(Number(el.dataset.i));
     if (act === 'saveNow') { save(); toast('已保存到当前槽位'); if (!$('#modal').classList.contains('hidden')) showMenu(); return; }
     if (act === 'slotSave') {
@@ -2635,9 +2786,15 @@
       save(); return render();
     }
     if (act === 'startSeason') {
+      hideFastMenu();
+      const pendingNego = (state.nego || []).filter((n) => n.team === state.userTeam).length;
+      if (pendingNego > 0 && !confirm(`你还有 ${pendingNego} 份自由球员报价正在谈判中，直接开启新赛季会放弃这些报价，确定继续吗？`)) return;
       O.startNewSeason(state);
       draft = null; lastGame = null;
-      save(); return render();
+      view = 'dashboard';
+      save(); render();
+      toast(`${state.season - 1}-${String(state.season).slice(2)} 新赛季正式开打！`);
+      return;
     }
     if (act === 'draftReport') { draftReport(el.dataset.id); return; }
     if (act === 'draftPick') {
@@ -2696,7 +2853,12 @@
 
   function advance(n) {
     if (!state) return;
-    if (state.phase === 'offseason' && state.off && state.off.step === 'draft') return;
+    if (state.phase === 'offseason' && state.off && state.off.step === 'draft') {
+      view = 'draft';
+      render();
+      toast('请先完成休赛期选秀大会，再进入自由市场与新赛季');
+      return;
+    }
     for (let i = 0; i < n; i++) {
       if (state.phase === 'offseason' && state.off && state.off.step === 'draft') break;
       const beforePhase = state.phase;
@@ -2705,6 +2867,9 @@
     }
     save();
     render();
+    if (state.phase === 'offseason' && state.off && state.off.step === 'fa' && state.date >= `${state.season}-07-18` && !(state.nego || []).some((x) => x.team === state.userTeam)) {
+      toast('自由市场差不多结束了，可在总览页或右上角菜单点击「开启新赛季」');
+    }
   }
 
   function fastToDeadline() {

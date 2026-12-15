@@ -714,8 +714,12 @@
     // A trade exception absorbs one player's salary and cannot be combined with salary going out.
     const tpeA = outA.find((x) => x.kind === 'tpe');
     const tpeB = outB.find((x) => x.kind === 'tpe');
-    let okA = salOutA === 0 ? true : salInA <= salOutA * 1.25 + 100000 || salInA <= roomA;
-    let okB = salOutB === 0 ? true : salInB <= salOutB * 1.25 + 100000 || salInB <= roomB;
+    let okA = salInA === 0 ? true
+      : salOutA === 0 ? (salInA <= roomA || salInA <= CAP.min + 50000)
+        : (salInA <= salOutA * 1.25 + 100000 || salInA <= roomA);
+    let okB = salInB === 0 ? true
+      : salOutB === 0 ? (salInB <= roomB || salInB <= CAP.min + 50000)
+        : (salInB <= salOutB * 1.25 + 100000 || salInB <= roomB);
     if (tpeA) {
       const tpe = findTpe(state, teamA, tpeA.id);
       if (!tpe) return { ok: false, msg: '交易特例已过期' };
@@ -732,8 +736,14 @@
       if (salInB > tpe.amount) return { ok: false, msg: `交易特例只有 ${root.Core.fmtM(tpe.amount)}，吃不下 ${root.Core.fmtM(salInB)}` };
       okB = true;
     }
-    if (!okA) return { ok: false, msg: `${teamA} 薪资配平失败：最多可接 ${root.Core.fmtM(salOutA * 1.25 + 100000)}` };
-    if (!okB) return { ok: false, msg: `${teamB} 薪资配平失败：最多可接 ${root.Core.fmtM(salOutB * 1.25 + 100000)}` };
+    if (!okA) {
+      const maxA = salOutA === 0 ? Math.max(CAP.min, roomA) : Math.max(salOutA * 1.25 + 100000, roomA);
+      return { ok: false, msg: `${teamA} 薪资配平失败：最多可接 ${root.Core.fmtM(Math.max(0, maxA))}（当前需接 ${root.Core.fmtM(salInA)}）` };
+    }
+    if (!okB) {
+      const maxB = salOutB === 0 ? Math.max(CAP.min, roomB) : Math.max(salOutB * 1.25 + 100000, roomB);
+      return { ok: false, msg: `${teamB} 薪资配平失败：最多可接 ${root.Core.fmtM(Math.max(0, maxB))}（当前需接 ${root.Core.fmtM(salInB)}）` };
+    }
     return { ok: true };
   }
 
@@ -814,6 +824,23 @@
     const vB = outB.reduce((a, x) => a + assetValue(state, x, yearOffset), 0);
     if (!outA.length && !outB.length) return { accept: false, msg: '请先选择双方筹码', ratio: 0, vA: 0, vB: 0 };
     if (!outB.length) return { accept: false, msg: '对方不会白送球员', ratio: 99, vA, vB };
+    // Enforce no-trade clauses when destination team is struggling (unless player requested a trade)
+    const checkNtc = (outs, destAbbr) => {
+      const dt = state.teams[destAbbr];
+      const dg = dt ? (dt.wins + dt.losses) : 0;
+      const dPct = dg >= 10 ? dt.wins / dg : 0.52;
+      if (dPct >= 0.48) return null;
+      for (const x of outs) {
+        if (x.kind !== 'player') continue;
+        const p = state.players.find((q) => q.id === x.id);
+        if (p && p.noTrade && !p.tradeRequest) return p;
+      }
+      return null;
+    };
+    const ntcHit = checkNtc(outA, teamB) || checkNtc(outB, teamA);
+    if (ntcHit) {
+      return { accept: false, msg: `${ntcHit.name} 拥有交易否决权，拒绝前往战绩低迷的球队。`, ratio: 0, vA, vB };
+    }
     // AI wants a premium when giving up the best asset
     // The AI never trades straight up. What it asks for depends on what it loses
     // and where it sits: contenders want players back, rebuilders want picks.
@@ -835,13 +862,257 @@
       return { accept: false, msg: '对方直接挂了电话：这种报价没得谈。', ratio: vB ? vA / vB : 99, vA, vB };
     }
     const ratio = vB === 0 ? 99 : vA / vB;
+    const needA = Math.round(vB * premium);
     const accept = vA >= vB * premium;
     let msg;
     if (accept) msg = '对方接受了报价。';
-    else if (ratio > premium * 0.92) msg = `几乎了，还差一点（对方要 ${Math.round(premium * 100)}% 的价值）。`;
-    else if (ratio > premium * 0.7) msg = '差距明显，对方要更多。';
-    else msg = '这个报价差得太远。';
+    else if (ratio > premium * 0.90) msg = `很接近了，还差约 ${Math.max(1, needA - Math.round(vA))} 价值（点「自动配平」可补齐）。`;
+    else if (ratio > premium * 0.70) msg = `差距明显，还差约 ${Math.max(1, needA - Math.round(vA))} 价值（对方需要更多筹码）。`;
+    else msg = `报价差得太远（当前 ${Math.round(vA)} vs 对方心理价 ${needA}）。`;
     return { accept, msg, ratio, vA, vB, premium };
+  }
+
+  function makePlayerAsset(p) {
+    return { kind: 'player', id: p.id, name: p.name, salary: p.salary || 0, ovr: p.ovr };
+  }
+
+  function makePickAsset(pk) {
+    return { kind: 'pick', id: pk.id, name: `${pk.year} ${pk.orig} ${pk.round === 1 ? '首轮' : '次轮'}`, year: pk.year, round: pk.round };
+  }
+
+  // Auto-balance an in-progress trade between teamA and teamB:
+  // preserves user's selected pieces and adds minimal legal + AI-acceptable salary/value filler.
+  function autoBalanceTrade(state, teamA, teamB, outA0, outB0) {
+    if (!teamA || !teamB || teamA === teamB) return { ok: false, msg: '请先选择交易对手' };
+    const curA = (outA0 || []).map((x) => ({ ...x }));
+    const curB = (outB0 || []).map((x) => ({ ...x }));
+    if (!curA.length && !curB.length) {
+      return { ok: false, msg: '请先至少勾选一名球员或选秀权，或直接点「随机交易提案」' };
+    }
+    const hasId = (list, id) => list.some((x) => x.id === id);
+    const rosterA = root.Core.rosterOf(teamA, state.players).sort((a, b) => b.ovr - a.ovr);
+    const rosterB = root.Core.rosterOf(teamB, state.players).sort((a, b) => b.ovr - a.ovr);
+    const untouchA = new Set(rosterA.slice(0, 2).map((p) => p.id));
+    const untouchB = new Set(rosterB.slice(0, 2).map((p) => p.id));
+    const picksA = state.picks.filter((pk) => pk.owner === teamA && !pk.used && pk.year >= state.season)
+      .sort((a, b) => pickAssetValue(state, a) - pickAssetValue(state, b));
+    const picksB = state.picks.filter((pk) => pk.owner === teamB && !pk.used && pk.year >= state.season)
+      .sort((a, b) => pickAssetValue(state, a) - pickAssetValue(state, b));
+
+    const salOf = (list) => list.filter((x) => x.kind === 'player').reduce((a, x) => a + (x.salary || 0), 0);
+    const cntOf = (list) => list.filter((x) => x.kind === 'player').length;
+    const roomAfter = (abbr, outList) => CAP.cap - root.Core.payrollOf(abbr, state.players, state) + salOf(outList);
+
+    // If user only picked outgoing assets (outB empty), pick a fair target from teamB first
+    if (!curB.length) {
+      const vA0 = curA.reduce((a, x) => a + assetValue(state, x), 0);
+      const salA0 = salOf(curA);
+      const candsB = rosterB.filter((p) => !hasId(curB, p.id) && !untouchB.has(p.id) && root.Core.tradeValue(p) <= vA0 * 1.02)
+        .sort((a, b) => {
+          const scoreA = Math.abs(root.Core.tradeValue(a) - vA0 * 0.85) + Math.abs((a.salary || 0) - salA0) / 1e5;
+          const scoreB = Math.abs(root.Core.tradeValue(b) - vA0 * 0.85) + Math.abs((b.salary || 0) - salA0) / 1e5;
+          return scoreA - scoreB;
+        });
+      if (candsB.length) {
+        curB.push(makePlayerAsset(candsB[0]));
+      } else if (picksB.length) {
+        const bestPk = picksB.slice().reverse().find((pk) => pickAssetValue(state, pk) <= vA0 * 0.95) || picksB[0];
+        if (bestPk) curB.push(makePickAsset(bestPk));
+      }
+    }
+
+    // Step 1: Fix salary matching (up to 3 filler additions total)
+    for (let step = 0; step < 4; step++) {
+      const leg = tradeLegal(state, teamA, teamB, curA, curB);
+      if (leg.ok) break;
+      const salA = salOf(curA), salB = salOf(curB);
+      const roomA = roomAfter(teamA, curA), roomB = roomAfter(teamB, curB);
+      const needA = salB > Math.max(salA * 1.25 + 100000, roomA) ? Math.max(0, (salB - 100000) / 1.25 - salA) : 0;
+      const needB = salA > Math.max(salB * 1.25 + 100000, roomB) ? Math.max(0, (salA - 100000) / 1.25 - salB) : 0;
+      const overA = rosterA.length - cntOf(curA) + cntOf(curB) > 15;
+      const overB = rosterB.length - cntOf(curB) + cntOf(curA) > 15;
+
+      if (needA > 0 || overA) {
+        const pool = rosterA.filter((p) => !hasId(curA, p.id) && !untouchA.has(p.id) && (p.salary || 0) > 0);
+        if (!pool.length) break;
+        const targetSal = needA > 0 ? needA : CAP.min;
+        pool.sort((a, b) => {
+          const da = Math.abs((a.salary || 0) - targetSal) + root.Core.tradeValue(a) * 12000;
+          const db = Math.abs((b.salary || 0) - targetSal) + root.Core.tradeValue(b) * 12000;
+          return da - db;
+        });
+        curA.push(makePlayerAsset(pool[0]));
+      } else if (needB > 0 || overB) {
+        const pool = rosterB.filter((p) => !hasId(curB, p.id) && !untouchB.has(p.id) && (p.salary || 0) > 0);
+        if (!pool.length) break;
+        const targetSal = needB > 0 ? needB : CAP.min;
+        pool.sort((a, b) => {
+          const da = Math.abs((a.salary || 0) - targetSal) + root.Core.tradeValue(a) * 12000;
+          const db = Math.abs((b.salary || 0) - targetSal) + root.Core.tradeValue(b) * 12000;
+          return da - db;
+        });
+        curB.push(makePlayerAsset(pool[0]));
+      } else {
+        break;
+      }
+    }
+
+    // Step 2: Balance value so AI accepts without stripping user's top stars
+    let ev = evaluateTrade(state, teamA, teamB, curA, curB);
+    let picksAdded = 0;
+    while (!ev.accept && picksAdded < 4) {
+      const leg = tradeLegal(state, teamA, teamB, curA, curB);
+      if (!leg.ok) break;
+      const gap = Math.max(10, (ev.vB || 0) * (ev.premium || 1.1) - (ev.vA || 0));
+      // Prefer a single pick close to the gap, otherwise largest available pick
+      const availPicks = picksA.filter((pk) => !hasId(curA, pk.id));
+      if (availPicks.length) {
+        const fit = availPicks.find((pk) => pickAssetValue(state, pk) >= gap * 0.85) || availPicks[availPicks.length - 1];
+        curA.push(makePickAsset(fit));
+        picksAdded++;
+        ev = evaluateTrade(state, teamA, teamB, curA, curB);
+        continue;
+      }
+      // If no picks left, try adding one non-untouchable role player that keeps trade legal
+      const availPl = rosterA.filter((p) => !hasId(curA, p.id) && !untouchA.has(p.id) && root.Core.tradeValue(p) > 40)
+        .sort((a, b) => Math.abs(root.Core.tradeValue(a) - gap) - Math.abs(root.Core.tradeValue(b) - gap));
+      const addedPl = availPl.find((p) => tradeLegal(state, teamA, teamB, curA.concat([makePlayerAsset(p)]), curB).ok);
+      if (addedPl) {
+        curA.push(makePlayerAsset(addedPl));
+        picksAdded++;
+        ev = evaluateTrade(state, teamA, teamB, curA, curB);
+        continue;
+      }
+      break;
+    }
+
+    // Step 3: If user is significantly overpaying (ratio > 1.32), sweeten teamB's side with a pick if available
+    if (ev.accept && ev.ratio > 1.32) {
+      const surplus = (ev.vA || 0) - (ev.vB || 0) * (ev.premium || 1.1);
+      const sweet = picksB.filter((pk) => !hasId(curB, pk.id) && pickAssetValue(state, pk) <= surplus * 0.85).pop();
+      if (sweet) {
+        const testB = curB.concat([makePickAsset(sweet)]);
+        const testEv = evaluateTrade(state, teamA, teamB, curA, testB);
+        if (testEv.accept) { curB.push(makePickAsset(sweet)); ev = testEv; }
+      }
+    }
+
+    const finalLeg = tradeLegal(state, teamA, teamB, curA, curB);
+    if (!finalLeg.ok) {
+      return { ok: false, outA: curA, outB: curB, eval: ev, msg: `无法自动配平：${finalLeg.msg}` };
+    }
+    if (!ev.accept) {
+      return { ok: false, outA: curA, outB: curB, eval: ev, msg: `已尽量配平薪资，但筹码价值仍不够（${ev.msg}）` };
+    }
+    return { ok: true, outA: curA, outB: curB, eval: ev, msg: '已自动配平薪资与价值，对方愿意接受此方案！' };
+  }
+
+  // Trade Finder: shop user's selected assets across all 29 AI teams and return top legal, accepted offers.
+  function shopAssets(state, teamA, outA0) {
+    const outA = (outA0 || []).map((x) => ({ ...x }));
+    if (!outA.length) return { ok: false, offers: [], msg: '请先在左侧选择你想送出的球员或选秀权' };
+    const vA = outA.reduce((a, x) => a + assetValue(state, x), 0);
+    const salA = outA.filter((x) => x.kind === 'player').reduce((a, x) => a + (x.salary || 0), 0);
+    const offers = [];
+    const others = Object.keys(state.teams).filter((t) => t !== teamA);
+
+    for (const teamB of others) {
+      const rosterB = root.Core.rosterOf(teamB, state.players).sort((a, b) => root.Core.tradeValue(b) - root.Core.tradeValue(a));
+      const picksB = state.picks.filter((pk) => pk.owner === teamB && !pk.used && pk.year >= state.season)
+        .sort((a, b) => pickAssetValue(state, b) - pickAssetValue(state, a));
+      const tB = state.teams[teamB];
+      const gB = tB.wins + tB.losses;
+      const winPct = gB ? tB.wins / gB : 0.5;
+      let best = null;
+
+      const consider = (candB, tag) => {
+        if (!candB.length) return;
+        const ev = evaluateTrade(state, teamA, teamB, outA, candB);
+        if (!ev.accept) return;
+        const score = ev.vB * (1 + (winPct < 0.42 && candB.some((x) => x.kind === 'pick') ? 0.04 : 0));
+        if (!best || score > best.score) {
+          best = { teamB, outA, outB: candB, vA: ev.vA, vB: ev.vB, ratio: ev.ratio, tag, score };
+        }
+      };
+
+      // Candidate 1: single player + optional sweetener pick
+      for (const p of rosterB.slice(0, 10)) {
+        const pv = root.Core.tradeValue(p);
+        if (pv > vA * 1.05 || pv < vA * 0.25) continue;
+        const base = [makePlayerAsset(p)];
+        consider(base, p.age <= 24 ? '年轻即战力互换' : '即战力互换');
+        for (const pk of picksB.slice(0, 3)) {
+          consider(base.concat([makePickAsset(pk)]), '球员 + 选秀权');
+        }
+      }
+
+      // Candidate 2: 2-player package (useful for matching big contracts)
+      if (salA >= 15000000) {
+        const mid = rosterB.filter((p) => (p.salary || 0) >= salA * 0.25 && (p.salary || 0) <= salA * 0.95).slice(0, 7);
+        for (let i = 0; i < mid.length; i++) {
+          for (let j = i + 1; j < mid.length; j++) {
+            const pair = [makePlayerAsset(mid[i]), makePlayerAsset(mid[j])];
+            consider(pair, '双人打包配平');
+            if (picksB[0]) consider(pair.concat([makePickAsset(picksB[0])]), '双人 + 选秀权');
+          }
+        }
+      }
+
+      // Candidate 3: pick package (if teamB has cap room or user sends picks/cheap deal)
+      if (picksB.length) {
+        consider([makePickAsset(picksB[0])], '选秀权报价');
+        if (picksB.length >= 2) consider([makePickAsset(picksB[0]), makePickAsset(picksB[1])], '多签打包');
+        // Expiring filler + pick
+        const exp = rosterB.filter((p) => (p.years || 1) === 1 && (p.salary || 0) >= salA * 0.65).sort((a, b) => a.ovr - b.ovr)[0];
+        if (exp) consider([makePlayerAsset(exp), makePickAsset(picksB[0])], '到期合同 + 选秀权');
+      }
+
+      if (best) offers.push(best);
+    }
+
+    offers.sort((a, b) => b.vB - a.vB);
+    const top = offers.slice(0, 6);
+    if (!top.length) {
+      return { ok: false, offers: [], msg: '全联盟暂未找到能同时满足薪资配平与价值的报价（可尝试换筹码或搭配一名配平合同）' };
+    }
+    return { ok: true, offers: top, msg: `共收到 ${top.length} 份联盟真实报价` };
+  }
+
+  // Random Trade Idea: generate one fresh, legal, AI-accepted trade proposal for teamA.
+  function randomTradeIdea(state, teamA) {
+    const rosterA = root.Core.rosterOf(teamA, state.players).sort((a, b) => b.ovr - a.ovr);
+    if (rosterA.length < 6) return { ok: false, msg: '球队可用球员不足' };
+    const candidates = rosterA.slice(1, Math.min(11, rosterA.length));
+    const shuffled = RNG.shuffle(candidates);
+    for (const p of shuffled.slice(0, 6)) {
+      const res = shopAssets(state, teamA, [makePlayerAsset(p)]);
+      if (res.ok && res.offers.length) {
+        const pick = RNG.pick(res.offers.slice(0, Math.min(3, res.offers.length)));
+        return {
+          ok: true,
+          teamB: pick.teamB,
+          outA: pick.outA,
+          outB: pick.outB,
+          tag: pick.tag,
+          msg: `随机提案（${pick.tag}）：与 ${pick.teamB} 互换，对方愿意成交！`,
+        };
+      }
+    }
+    // Fallback: try auto-balancing a random partner target
+    const others = RNG.shuffle(Object.keys(state.teams).filter((t) => t !== teamA));
+    for (const teamB of others.slice(0, 6)) {
+      const rb = root.Core.rosterOf(teamB, state.players).sort((a, b) => b.ovr - a.ovr);
+      const target = rb[2 + RNG.int(Math.min(5, Math.max(1, rb.length - 3)))];
+      if (!target) continue;
+      const bal = autoBalanceTrade(state, teamA, teamB, [], [makePlayerAsset(target)]);
+      if (bal.ok) {
+        return {
+          ok: true, teamB, outA: bal.outA, outB: bal.outB, tag: '补强提案',
+          msg: `随机提案：从 ${teamB} 引进 ${target.name}，已自动配平，对方愿意成交！`,
+        };
+      }
+    }
+    return { ok: false, msg: '暂时没刷到合适的随机方案，再试一次或手动挑选目标球员' };
   }
 
   function executeTrade(state, teamA, teamB, outA, outB, opts = {}) {
@@ -849,12 +1120,28 @@
     const legal = tradeLegal(state, teamA, teamB, outA, outB);
     if (!legal.ok) return legal;
     for (const x of outA) {
-      if (x.kind === 'player') { const p = state.players.find((q) => q.id === x.id); if (p) { p.team = teamB; p.years = Math.max(1, p.years); } }
-      else { const pk = state.picks.find((q) => q.id === x.id); if (pk) pk.owner = teamB; }
+      if (x.kind === 'player') {
+        const p = state.players.find((q) => q.id === x.id);
+        if (p) {
+          p.team = teamB; p.years = Math.max(1, p.years);
+          if (root.Condition && root.Condition.clearFriction) root.Condition.clearFriction(state, p);
+        }
+      } else {
+        const pk = state.picks.find((q) => q.id === x.id);
+        if (pk) pk.owner = teamB;
+      }
     }
     for (const x of outB) {
-      if (x.kind === 'player') { const p = state.players.find((q) => q.id === x.id); if (p) { p.team = teamA; p.years = Math.max(1, p.years); } }
-      else { const pk = state.picks.find((q) => q.id === x.id); if (pk) pk.owner = teamA; }
+      if (x.kind === 'player') {
+        const p = state.players.find((q) => q.id === x.id);
+        if (p) {
+          p.team = teamA; p.years = Math.max(1, p.years);
+          if (root.Condition && root.Condition.clearFriction) root.Condition.clearFriction(state, p);
+        }
+      } else {
+        const pk = state.picks.find((q) => q.id === x.id);
+        if (pk) pk.owner = teamA;
+      }
     }
     // trade exceptions: spend the ones used, bank the difference for whoever sent more salary out
     for (const [side, outs] of [[teamA, outA], [teamB, outB]]) {
@@ -1010,11 +1297,15 @@
     const unhappy = core.filter((p) => (p.morale == null ? 70 : p.morale) < 52).sort((a, b) => (a.morale || 70) - (b.morale || 70))[0];
     const happy = core.filter((p) => (p.morale || 70) >= 78)[0];
     const angry = roster.find((p) => p.tradeRequest);
+    const roomLogs = (state.seasonLog || []).filter((x) => x && x.kind === 'room' && x.team === uid && x.text).slice(0, 2);
     const scenes = [];
     if (angry) {
       scenes.push(`更衣室里最刺眼的那个柜子属于${nm(angry.name)}。他在赛季中递交了交易申请，理由说得很直白：“我想去一个真会用我的地方。”`);
     } else if (unhappy) {
       scenes.push(`更衣室里不是没有声音。${nm(unhappy.name)}的出场时间和角色跟他赛季初想的对不上，他在训练后留了下来，把话说明白了：“我不在乎数据，我在乎的是球队到底要我做什么。”`);
+    }
+    if (roomLogs.length) {
+      scenes.push(roomLogs.map((x) => `${x.date || ''}，${x.text}。`).join(''));
     }
     if (happy && (!unhappy || happy.id !== unhappy.id)) {
       scenes.push(`${nm(happy.name)}是另一边：他打得舒服，也在公开场合替这套体系说话——“我们知道自己每天晚上要做什么。”`);
@@ -1091,12 +1382,13 @@
     }
 
     // ---- 5. injuries ----
-    const bad = (state.seasonLog || []).filter((x) => x.team === uid && x.sev !== 'minor')
-      .sort((a, b) => b.days - a.days).slice(0, 4);
+    const bad = (state.seasonLog || [])
+      .filter((x) => x && x.kind === 'injury' && x.team === uid && x.sev && x.sev !== 'minor' && x.player && x.label && Number.isFinite(x.days))
+      .sort((a, b) => (b.days || 0) - (a.days || 0)).slice(0, 4);
     if (bad.length) {
       P.push({
         head: '伤病',
-        text: bad.map((x) => `${x.date}，${nm(x.player)}${x.label}，预计缺阵 ${x.days} 天。`).join('') +
+        text: bad.map((x) => `${x.date || ''}，${nm(x.player)}${x.label}，预计缺阵 ${x.days} 天。`).join('') +
           '训练馆的康复区那阵子一直有人。',
       });
     }
@@ -1491,7 +1783,59 @@
     return { type: 'trade', target: null, until: root.League.addDays(state.date, 25), label: '25 天内送走他', stat: null };
   }
 
+  function mediateFriction(state, playerId) {
+    const p = state.players.find((x) => x.id === playerId);
+    if (!p || !p.team) return { ok: false, msg: '球员不在阵容中' };
+    if (!p.frictionWith) return { ok: false, msg: `${p.name} 目前没有队友摩擦` };
+    const roster = root.Core.rosterOf(p.team, state.players);
+    const mate = roster.find((x) => x.name === p.frictionWith);
+    if (!mate) {
+      if (root.Condition && root.Condition.clearFriction) root.Condition.clearFriction(state, p);
+      return { ok: true, resolved: true, msg: '对方已不在队中，心结自动解开。' };
+    }
+    if (p.lastMediate) {
+      const gap = root.League.diffDays(p.lastMediate, state.date);
+      if (gap < 5) return { ok: false, msg: `刚调解过不久，${5 - gap} 天后再组织会谈` };
+    }
+    const prof = root.Condition ? root.Condition.roomProfile(roster) : { leaders: [], glues: [] };
+    const t = state.teams[p.team];
+    const bothDiva = p.trait === 'diva' && mate.trait === 'diva';
+    let chance = 0.70;
+    if (prof.leaders.length) chance += 0.20;
+    if (prof.glues.length) chance += 0.08;
+    if (bothDiva) chance -= 0.18;
+    if (t && t.streak <= -3) chance -= 0.12;
+    chance = clamp(chance, 0.45, 0.96);
+
+    p.lastMediate = state.date;
+    mate.lastMediate = state.date;
+    const nm = (x) => (root.ZH && x ? root.ZH.name(x) : x);
+
+    if (RNG.chance(chance)) {
+      if (root.Condition && root.Condition.clearFriction) root.Condition.clearFriction(state, p);
+      else { p.frictionWith = null; mate.frictionWith = null; }
+      p.moraleMod = clamp((p.moraleMod || 0) + 5, -15, 10);
+      mate.moraleMod = clamp((mate.moraleMod || 0) + 5, -15, 10);
+      p.morale = clamp((p.morale || 70) + 5, 0, 100);
+      mate.morale = clamp((mate.morale || 70) + 5, 0, 100);
+      state.seasonLog = state.seasonLog || [];
+      state.seasonLog.push({ date: state.date, kind: 'room', team: p.team, text: `${nm(p.name)}与${nm(mate.name)}在管理层调解后握手言和` });
+      state.transactions.unshift({ date: state.date, type: '更衣室', text: `调解成功：${p.name} 与 ${mate.name} 冰释前嫌` });
+      const helper = prof.leaders[0] ? `在更衣室领袖 ${prof.leaders[0].name} 的撮合下，` : '';
+      return { ok: true, resolved: true, msg: `${helper}${p.name} 与 ${mate.name} 把话说开，握手言和（双方士气 +5，摩擦已解除）。` };
+    }
+    p.moraleMod = clamp((p.moraleMod || 0) + 2, -15, 10);
+    mate.moraleMod = clamp((mate.moraleMod || 0) + 2, -15, 10);
+    p.morale = clamp((p.morale || 70) + 2, 0, 100);
+    mate.morale = clamp((mate.morale || 70) + 2, 0, 100);
+    return {
+      ok: true, resolved: false,
+      msg: `双方火气消了一半（士气各 +2），但心结尚未完全解开。建议多赢几场球、配一名「更衣室领袖」压阵，或 5 天后再谈（也可考虑交易拆队）。`,
+    };
+  }
+
   function talk(state, playerId, type) {
+    if (type === 'mediate') return mediateFriction(state, playerId);
     const p = state.players.find((x) => x.id === playerId);
     const gate = canTalk(state, p);
     if (!gate.ok) return gate;
@@ -1507,7 +1851,7 @@
       } else if (tr === 'chill' || tr === 'teamfirst') {
         mul = 1.35;
         flavor = `${p.name} 很好说话，表示完全理解球队安排`;
-        p.frictionWith = null;
+        if (root.Condition && root.Condition.clearFriction) root.Condition.clearFriction(state, p);
       } else if (tr === 'competitor') {
         const t = state.teams[p.team];
         const losing = t && (t.wins + t.losses >= 5) && (t.wins / (t.wins + t.losses) < 0.45);
@@ -1518,13 +1862,13 @@
       } else if (tr === 'leader') {
         mul = 1.25;
         flavor = `${p.name}（更衣室领袖）点点头，表示会继续帮球队稳住更衣室`;
-        p.frictionWith = null;
+        if (root.Condition && root.Condition.clearFriction) root.Condition.clearFriction(state, p);
       }
       const boost = Math.max(1, (3 + Math.max(0, 60 - morale) * 0.12) * mul);
       p.moraleMod = Math.min(10, (p.moraleMod || 0) + boost);
       p.lastTalk = state.date;
       p.morale = root.Core.clamp((p.morale || 70) + Math.round(boost), 0, 100);
-      if (p.frictionWith && mul >= 1) p.frictionWith = null;
+      if (p.frictionWith && mul >= 1 && root.Condition && root.Condition.clearFriction) root.Condition.clearFriction(state, p);
       state.transactions.unshift({ date: state.date, type: '谈话', text: `${p.name}：安抚（士气 +${boost.toFixed(0)}）` });
       return { ok: true, msg: `${flavor}（士气 +${boost.toFixed(0)}）。` };
     }
@@ -1590,6 +1934,7 @@
     }
     p.team = null; p.salary = 0; p.years = 0; p.opt = 0; p.birdTeam = null;
     p.waived = true; p.waivedAt = state.date; p.restNextGame = false;
+    if (root.Condition && root.Condition.clearFriction) root.Condition.clearFriction(state, p);
     state.transactions.unshift({
       date: state.date, type: '裁员',
       text: `${team} 裁掉 ${p.name}${sal > 0 ? `（死钱 ${root.Core.fmtM(sal)} × ${yrs} 年）` : ''}`,
@@ -1873,12 +2218,13 @@
   root.Office = {
     finishSeason, makeDraftClass, revealDrafted, DRAFT_TIERS, draftOrder, runDraft, pickDraftProspect, listFreeAgents, askingPrice,
     signPlayer, aiFreeAgency, tradeLegal, evaluateTrade, executeTrade, assetValue,
+    autoBalanceTrade, shopAssets, randomTradeIdea,
     aiTradeOffer, startNewSeason, pushInbox, waivePlayer,
     setDeadline, tradeBlocked, daysToDeadline, pruneOffers, draftSlot, draftBoard, pickAssetValue,
     openNegotiation, raiseOffer, withdrawOffer, tickNegotiations, negoFor, rivalPool,
     writeStory, localizeTx,
     staffMarket, refreshStaffMarket, hireStaff, renewStaff, releaseStaff, tickStaff,
     signTradeDemand, signAndTrade, buyoutOpen, buyoutDemand, executeBuyout, aiBuyoutMarket, findTpe,
-    canTalk, talk, checkPromises, promisePlan, buildOffer, pushOffer, acceptOffer, rejectOffer, deadlineDayDeals,
+    canTalk, talk, mediateFriction, checkPromises, promisePlan, buildOffer, pushOffer, acceptOffer, rejectOffer, deadlineDayDeals,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -239,6 +239,21 @@
         p.unhappyDays = p.morale < 32 ? (p.unhappyDays || 0) + 1 : 0;
         p.happyDays = p.morale >= 55 ? (p.happyDays || 0) + 1 : 0;
         if (p.tradeRequest && p.happyDays >= 5) p.tradeRequest = false;
+        // Maintain locker room friction lifecycle: clear if teammate left, or fade naturally over time
+        if (p.frictionWith) {
+          const mate = roster.find((x) => x.name === p.frictionWith);
+          if (!mate) {
+            p.frictionWith = null;
+            p.frictionDays = 0;
+          } else {
+            p.frictionDays = (p.frictionDays || 0) + 1;
+            const winRate10 = (team.recent || []).length ? mean(team.recent.slice(-10)) : 0.5;
+            if (p.frictionDays >= 18 && (prof.leaders.length || winRate10 >= 0.45)) {
+              p.frictionWith = null;
+              p.frictionDays = 0;
+            }
+          }
+        }
       }
 
       // public discontent: divas/competitors speak up faster, chill/teamfirst rarely request trades
@@ -292,6 +307,7 @@
             a.moraleMod = clamp((a.moraleMod || 0) - 4, -15, 10);
             b.moraleMod = clamp((b.moraleMod || 0) - 3, -15, 10);
             a.frictionWith = b.name; b.frictionWith = a.name;
+            a.frictionDays = 0; b.frictionDays = 0;
             team.lastRoomEvent = state.date;
             if (team.abbr === state.userTeam) {
               state.seasonLog = state.seasonLog || [];
@@ -299,7 +315,7 @@
               root.Office.pushInbox(state, {
                 type: 'morale',
                 title: `更衣室摩擦：${a.name} 与 ${b.name}`,
-                body: `近期球队战绩或球权分配引发不满，两人在训练后发生口角（士气 -4/-3）。建议去球员详情页「对话」安抚，或考虑调整轮换/交易拆队。`,
+                body: `近期球队战绩或球权分配引发不满，两人在训练后发生口角（士气 -4/-3）。可在仪表盘/阵容页点击「组织调解」化解矛盾，或调整轮换/交易拆队。`,
               });
             }
           }
@@ -360,8 +376,37 @@
     }
   }
 
+  function activeFrictions(state, abbr) {
+    const roster = rosterOf(state, abbr);
+    const seen = new Set();
+    const pairs = [];
+    for (const p of roster) {
+      if (!p.frictionWith) continue;
+      const mate = roster.find((x) => x.name === p.frictionWith);
+      if (!mate) continue;
+      const key = [p.id, mate.id].sort().join('|');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pairs.push({ a: p, b: mate, days: Math.max(p.frictionDays || 0, mate.frictionDays || 0) });
+    }
+    return pairs;
+  }
+
+  function clearFriction(state, player) {
+    if (!player) return;
+    const oldTarget = player.frictionWith;
+    player.frictionWith = null;
+    player.frictionDays = 0;
+    for (const q of state.players) {
+      if (q.frictionWith === player.name || (oldTarget && q.name === oldTarget && q.frictionWith === player.name)) {
+        q.frictionWith = null;
+        q.frictionDays = 0;
+      }
+    }
+  }
+
   root.Condition = {
-    TRAITS, assignTrait, traitOf, roomProfile,
+    TRAITS, assignTrait, traitOf, roomProfile, activeFrictions, clearFriction,
     afterGame, recover, daily, breakdown, moraleScore, ensureFields, rosterOf,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

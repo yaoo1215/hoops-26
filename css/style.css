@@ -139,6 +139,7 @@ tr.click:hover td{background:#ffffff08}
 .scroll{max-height:330px;overflow:auto}
 .big{font-size:34px;font-weight:800;font-family:var(--mono);letter-spacing:-1px}
 .splitcol{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.splitcol > *{min-width:0}
 .bar{height:5px;background:#1b2433;border-radius:4px;overflow:hidden}
 .bar i{display:block;height:100%;background:linear-gradient(90deg,#2fb5ff,#37c98b)}
 @media(max-width:1050px){.hero,.gamewrap,.splitcol{grid-template-columns:1fr}nav{overflow-x:auto}}

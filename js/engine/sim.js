@@ -3,13 +3,13 @@
   'use strict';
   const { RNG, clamp, mean } = root.Core;
 
-  // Calibrated against 2025-26 league averages (see tools/calibrate.mjs).
+  // Calibrated against 2025-26 league averages (v3.0 realistic FT%, shot profile, SF defense).
   const TUNE = {
-    rimPct: 0.676, midPct: 0.432, threePct: 0.350,
-    tovRate: 0.127, orbRate: 0.245,
+    rimPct: 0.658, midPct: 0.420, threePct: 0.338,
+    tovRate: 0.134, orbRate: 0.232,
     homeAdv: 0.021,
-    foulRim: 0.232, foulMid: 0.072, foulThree: 0.038, andOne: 0.075,
-    actionWeights: { transition: 0.115, pnr: 0.185, iso: 0.135, post: 0.085, spot: 0.255, cut: 0.125, offscreen: 0.10 },
+    foulRim: 0.198, foulMid: 0.064, foulThree: 0.032, andOne: 0.068,
+    actionWeights: { transition: 0.115, pnr: 0.185, iso: 0.135, post: 0.095, spot: 0.240, cut: 0.135, offscreen: 0.095 },
     shotMix: {
       transition: { rim: 0.60, mid: 0.02, three: 0.38 },
       pnr: { rim: 0.38, mid: 0.26, three: 0.36 },
@@ -24,6 +24,11 @@
   const POS_BIG = { PF: 1, C: 1 };
   const isOut = (p) => (root.Injury ? root.Injury.isOut(p) : !!p.injDays);
   const POS_IDX = { PG: 1, SG: 2, SF: 3, PF: 4, C: 5 };
+
+  // Free-throw percentage mapped from internal engine ft scale (league avg ~62 -> ~77.5% FT).
+  function ftPctOf(p) {
+    return clamp(0.775 + ((p.ft || 62) - 62) * 0.0055, 0.52, 0.93);
+  }
 
   function usageWeight(p) {
     const scoring = 0.42 * (p.ins || 55) + 0.36 * (p.three || 50) + 0.22 * (p.mid || 50);
@@ -58,7 +63,7 @@
     const tw = wUsage.reduce((a, x) => a + x.w, 0);
     wUsage.forEach((x) => { x.p.usage = x.w / tw; });
     // shot share: stars take a bigger but bounded slice of the pie
-    const shareRaw = roster.map((p) => Math.pow(Math.max(2, p.ovr - 45), 1.40));
+    const shareRaw = roster.map((p) => Math.pow(Math.max(6, p.ovr - 42), 1.05));
     const shareSum = shareRaw.reduce((a, b) => a + b, 0);
     roster.forEach((p, i) => { p.share = shareRaw[i] / shareSum; });
     return {
@@ -94,33 +99,60 @@
 
   function chooseShooter(ctx, action, five, clutch) {
     let skill;
+    let roleMul = () => 1;
     switch (action) {
-      case 'spot': skill = (p) => p.three || 40; break;
-      case 'offscreen': skill = (p) => 0.6 * (p.three || 40) + 0.4 * (p.mid || 40); break;
-      case 'post': skill = (p) => 0.75 * (p.ins || 40) + 0.25 * (p.str || 40) + (p.h - 79) * 1.4; break;
-      case 'pnr': skill = (p) => 0.45 * (p.handle || 40) + 0.3 * (p.pass || 40) + 0.25 * (p.three || 40); break;
-      case 'iso': skill = (p) => 0.55 * (p.handle || 40) + 0.45 * (p.mid || 40); break;
-      case 'cut': skill = (p) => 0.65 * (p.ins || 40) + 0.35 * (p.spd || 40); break;
-      default: skill = (p) => 0.6 * (p.spd || 40) + 0.4 * (p.ins || 40);
+      case 'spot':
+        skill = (p) => p.three || 40;
+        roleMul = (p) => Math.pow(clamp(((p.three || 35) - 18) / 48, 0.06, 1.18), 2.0);
+        break;
+      case 'offscreen':
+        skill = (p) => 0.6 * (p.three || 40) + 0.4 * (p.mid || 40);
+        roleMul = (p) => Math.pow(clamp((0.65 * (p.three || 35) + 0.35 * (p.mid || 40) - 18) / 48, 0.10, 1.18), 1.7);
+        break;
+      case 'post':
+        skill = (p) => 0.75 * (p.ins || 40) + 0.25 * (p.str || 40) + (p.h - 79) * 1.4;
+        roleMul = (p) => Math.pow(clamp(((p.ins || 45) + (p.h - 76) * 2.2) / 68, 0.22, 1.30), 1.4);
+        break;
+      case 'pnr':
+        skill = (p) => 0.45 * (p.handle || 40) + 0.3 * (p.pass || 40) + 0.25 * (p.three || 40);
+        roleMul = (p) => clamp(((p.handle || 45) + 22) / 72, 0.50, 1.16);
+        break;
+      case 'iso':
+        skill = (p) => 0.55 * (p.handle || 40) + 0.45 * (p.mid || 40);
+        roleMul = (p) => clamp(((p.handle || 45) + 20) / 72, 0.45, 1.18);
+        break;
+      case 'cut':
+        skill = (p) => 0.65 * (p.ins || 40) + 0.35 * (p.spd || 40);
+        break;
+      default:
+        skill = (p) => 0.6 * (p.spd || 40) + 0.4 * (p.ins || 40);
     }
     if (clutch) {
       // the ball finds the best player: share matters much more than it does in a
       // normal possession, and the star's rating adds on top of it
-      const star = (p) => 0.62 + Math.max(0, (root.Core.effOvr(p) - 58) / 46);
-      return pickWeighted(five, (p) => Math.pow(p.share || 0.1, 0.30) * star(p) * (0.86 + (skill(p) / 99) * 0.28));
+      const star = (p) => 0.65 + Math.max(0, (root.Core.effOvr(p) - 60) / 52);
+      return pickWeighted(five, (p) => Math.pow(p.share || 0.1, 0.26) * star(p) * roleMul(p) * (0.88 + (skill(p) / 99) * 0.24));
     }
-    return pickWeighted(five, (p) => Math.pow(p.share || 0.1, 0.55) * (0.82 + (skill(p) / 99) * 0.36));
+    return pickWeighted(five, (p) => Math.pow(p.share || 0.1, 0.32) * roleMul(p) * (0.85 + (skill(p) / 99) * 0.30));
   }
 
   function chooseDefender(defCtx, five, action, shotType) {
-    const guards = five.filter((p) => p.pos === 'PG' || p.pos === 'SG');
-    const bigs = five.filter((p) => p.pos === 'PF' || p.pos === 'C');
+    const perim = five.filter((p) => p.pos === 'PG' || p.pos === 'SG' || p.pos === 'SF');
+    const interior = five.filter((p) => p.pos === 'SF' || p.pos === 'PF' || p.pos === 'C');
     if (shotType === 'three' || action === 'pnr' || action === 'iso') {
-      const pool = guards.length ? guards : five;
-      return pickWeighted(pool, (p) => (p.pdef || 50) ** 1.4);
+      const pool = perim.length ? perim : five;
+      return pickWeighted(pool, (p) => (p.pdef || 50) ** 1.45);
     }
-    const pool = bigs.length ? bigs : five;
-    return pickWeighted(pool, (p) => ((p.idef || 50) * 1.2 + (p.h - 78) * 3) ** 1.2);
+    if (shotType === 'mid') {
+      const wings = five.filter((p) => p.pos === 'SG' || p.pos === 'SF' || p.pos === 'PF');
+      const pool = wings.length ? wings : five;
+      return pickWeighted(pool, (p) => ((p.pdef || 50) * 0.55 + (p.idef || 50) * 0.45) ** 1.35);
+    }
+    const pool = interior.length ? interior : five;
+    return pickWeighted(pool, (p) => {
+      const posW = p.pos === 'C' ? 1.55 : p.pos === 'PF' ? 1.12 : 0.48;
+      return posW * Math.max(10, (p.idef || 50) * 1.15 + Math.max(0, (p.h || 78) - 76) * 2.4) ** 1.35;
+    });
   }
 
   function createSession(state, homeAbbr, awayAbbr, opts = {}) {
@@ -297,7 +329,12 @@
 
       const shooter = chooseShooter(off, action, five, clutch);
       const mix = TUNE.shotMix[action];
-      const shotType = pickWeighted(['rim', 'mid', 'three'], (k) => mix[k]);
+      // Shooter-aware shot profile: non-shooting bigs won't hoist threes, snipers lean into threes
+      const threeTend = clamp(((shooter.three || 35) - 24) / 36, 0.015, 1.25);
+      const midTend = clamp(((shooter.mid || 45) - 22) / 42, 0.20, 1.30);
+      const rimTend = clamp(((shooter.ins || 50) - 20) / 42, 0.40, 1.45);
+      const shotW = { rim: mix.rim * rimTend, mid: mix.mid * midTend, three: mix.three * threeTend };
+      const shotType = pickWeighted(['rim', 'mid', 'three'], (k) => shotW[k]);
       const screener = primaryScreener(five, pg ? pg.id : null, shooter.id);
       const handler = (action === 'iso' || action === 'pnr') && (shooter.handle || 50) >= 65
         ? shooter : (pg || shooter);
@@ -306,7 +343,7 @@
       const foulP = shotType === 'rim' ? TUNE.foulRim : shotType === 'three' ? TUNE.foulThree : TUNE.foulMid;
       if (RNG.chance(foulP)) {
         const ftN = shotType === 'three' ? 3 : 2;
-        const ftPct = clamp(0.60 + ((shooter.ft || 70) - 70) * 0.006, 0.42, 0.94);
+        const ftPct = ftPctOf(shooter);
         let made = 0;
         const ftSeq = [];
         for (let i = 0; i < ftN; i++) {
@@ -320,7 +357,7 @@
         const df = chooseDefender(def, dfive, action, shotType);
         box[df.id].pf++; dStats.pf++;
         const lastMade = ftSeq[ftSeq.length - 1];
-        const ftReb = lastMade ? null : pickWeighted(dfive, (p) => (p.reb || 50) ** 1.8);
+        const ftReb = lastMade ? null : pickWeighted(dfive, (p) => (p.reb || 50) ** 1.18);
         nextEntry = lastMade ? { kind: 'inbound', pid: null } : { kind: 'rebound', pid: ftReb ? ftReb.id : null };
         events.push({
           q, clock: clockEnd, clockStart: Math.round(clockStart), dur: Math.round(dur),
@@ -379,7 +416,7 @@
         if (RNG.chance(andOneP)) {
           andOne = true;
           box[defender.id].pf++; dStats.pf++;
-          const ftPct = clamp(0.60 + ((shooter.ft || 70) - 70) * 0.006, 0.42, 0.94);
+          const ftPct = ftPctOf(shooter);
           bonusMade = RNG.chance(ftPct) ? 1 : 0;
           box[shooter.id].fta += 1; oStats.fta += 1;
           if (bonusMade) {
@@ -408,13 +445,13 @@
       const defRebW = dfive.reduce((a, p) => a + (p.reb || 50) ** 1.6, 0);
       const orbP = clamp(TUNE.orbRate * Math.pow(offRebW / Math.max(1, defRebW), 0.75), 0.07, 0.46);
       if (RNG.chance(orbP)) {
-        const reb = pickWeighted(five, (p) => (p.reb || 50) ** 1.8);
+        const reb = pickWeighted(five, (p) => (p.reb || 50) ** 1.18);
         box[reb.id].reb++; box[reb.id].oreb++; oStats.reb++; oStats.oreb++;
         const putback = RNG.chance(0.55);
         const t2 = putback ? 'rim' : 'three';
         const sh2 = putback
           ? reb
-          : pickWeighted(five.filter((p) => p !== reb).length ? five.filter((p) => p !== reb) : five, (p) => (p.three || 40) ** 1.8);
+          : pickWeighted(five.filter((p) => p !== reb).length ? five.filter((p) => p !== reb) : five, (p) => Math.pow(Math.max(10, (p.three || 35) - 18), 2.2));
         const df2 = chooseDefender(def, dfive, 'cut', t2);
         const defSkill2 = t2 === 'rim' ? df2.idef : df2.pdef;
         const base2 = t2 === 'rim' ? TUNE.rimPct + 0.03 : TUNE.threePct - 0.01;
@@ -439,7 +476,7 @@
           });
           return pts2;
         }
-        const dreb2 = pickWeighted(dfive, (p) => (p.reb || 50) ** 1.8);
+        const dreb2 = pickWeighted(dfive, (p) => (p.reb || 50) ** 1.18);
         box[dreb2.id].reb++; dStats.reb++;
         nextEntry = { kind: 'rebound', pid: dreb2.id };
         events.push({
@@ -451,7 +488,7 @@
         });
         return 0;
       }
-      const dreb = pickWeighted(dfive, (p) => (p.reb || 50) ** 1.8);
+      const dreb = pickWeighted(dfive, (p) => (p.reb || 50) ** 1.18);
       box[dreb.id].reb++; dStats.reb++;
       nextEntry = { kind: 'rebound', pid: dreb.id };
       events.push({
