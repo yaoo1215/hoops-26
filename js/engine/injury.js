@@ -78,7 +78,11 @@
     for (let i = 0; i < drop; i++) {
       const k = keys[Math.floor(rng.next() * keys.length)];
       const before = p[k] == null ? (p.ovr || 60) : p[k];
-      p[k] = clamp(Math.round(before - (2 + Math.floor(rng.next() * 4))), 20, 99);
+      const delta = 2 + Math.floor(rng.next() * 4);
+      p[k] = clamp(Math.round(before - delta), 20, 99);
+      if (p.k2a && p.k2a[k] != null) {
+        p.k2a[k] = clamp(Math.round(p.k2a[k] - delta / 1.72), 25, 99);
+      }
       hit.push(k);
     }
     const ovrDrop = 1 + Math.floor(rng.next() * (young ? 3 : 2));

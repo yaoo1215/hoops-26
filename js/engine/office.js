@@ -80,7 +80,6 @@
     };
     review.story = writeStory(state);
     state.review = review;
-    review.story = writeStory(state);
 
     state.history.unshift({
       season: state.season, champion: finals,
@@ -108,48 +107,95 @@
       });
     }
 
-    // aging + development
+    // aging + development (personality, mentor, G-League floor, and bust/gem divergence)
+    const teamMentors = {};
+    for (const abbr of Object.keys(state.teams)) {
+      const rs = state.players.filter((x) => x.team === abbr && !x.retired);
+      teamMentors[abbr] = rs.some((x) => (x.age || 25) >= 28 && (x.trait === 'leader' || x.trait === 'teamfirst'));
+    }
     for (const p of state.players) {
       if (p.retired) continue;
       p.age += 1;
       p.exp = (p.exp || 0) + 1;
-      if (p.exp >= 1) p.rookie = false;      // the 新秀 tag is a first-year thing only
+      if (p.exp >= 1) p.rookie = false;
+
+      // Finish revealing rookie trueOvr after Year 1 if any scouting illusion remained
+      if (p.trueOvr != null && p.exp === 1 && p.ovr !== p.trueOvr) {
+        const diff = p.trueOvr - p.ovr;
+        p.ovr = clamp(Math.round(p.ovr + diff), 38, 97);
+        ['ins', 'mid', 'three', 'ft', 'pass', 'handle', 'oiq', 'diq', 'pdef', 'idef', 'reb', 'spd', 'str', 'sta', 'dur'].forEach((k) => {
+          p[k] = clamp(Math.round((p[k] || p.ovr) + diff), 20, 99);
+        });
+        delete p.trueOvr;
+      }
+
       const truth = p.truePot || p.pot || p.ovr;       // scouts can be wrong; growth follows the truth
       const gap = Math.max(0, truth - p.ovr);
       const eth = p.workEthic == null ? 0.55 : p.workEthic;
-      const ethMul = 0.7 + eth * 0.6;
+      const ethMul = 0.65 + eth * 0.68;
 
-      // Opportunity gates development: a 20-year-old who never leaves the bench
-      // does not improve like one playing 30 minutes, no matter his ceiling.
+      // Personality & mentorship growth multipliers
+      const tr = p.trait || (root.Condition ? root.Condition.assignTrait(p) : 'teamfirst');
+      let traitMul = 1.0;
+      if (tr === 'gymrat') traitMul = 1.22;
+      else if (tr === 'chill') traitMul = 0.80;
+      else if (tr === 'diva' && (p.morale || 70) < 50) traitMul = 0.72;
+      else if (tr === 'leader' || tr === 'competitor') traitMul = 1.05;
+      const mentorBonus = (p.age <= 22 && p.team && (teamMentors[p.team] || (p.mentorBoost || 0) > 0)) ? 1.12 : 1.0;
+
+      // Opportunity: playing real minutes accelerates growth, while young players (<=23)
+      // on the bench still get G-League / summer gym floor so 2nd-round gems aren't soft-locked.
       const mpg = p.st && p.st.gp ? p.st.min / p.st.gp : 0;
-      const opp = mpg >= 28 ? 1.15 : mpg >= 22 ? 1 : mpg >= 15 ? 0.78 : mpg >= 8 ? 0.5 : mpg >= 3 ? 0.28 : 0.12;
+      let opp = mpg >= 28 ? 1.20 : mpg >= 22 ? 1.05 : mpg >= 15 ? 0.86 : mpg >= 8 ? 0.66 : mpg >= 3 ? 0.48 : 0.25;
+      if (p.age <= 23 && p.team) {
+        const floorOpp = tr === 'gymrat' ? 0.78 : (p.lateBloomer || p.gem) ? 0.72 : 0.58;
+        opp = Math.max(opp, floorOpp);
+      }
       const tsRaw = p.st && p.st.fga ? p.st.pts / (2 * (p.st.fga + 0.44 * p.st.fta) || 1) : 0.55;
-      const eff = clamp(0.78 + (tsRaw - 0.54) * 1.1, 0.6, 1.2);
+      const eff = clamp(0.84 + (tsRaw - 0.54) * 0.9, 0.68, 1.18);
 
       let delta = 0;
-      if (p.lateBloomer && p.age <= 21) delta = Math.min(gap, Math.round(RNG.range(0, 2)));
-      else if (p.lateBloomer && p.age <= 27) delta = Math.min(gap, Math.round(RNG.range(4, 8)));
-      else if (p.lateBloomer && p.age <= 29) delta = Math.min(gap, Math.round(RNG.range(1, 3)));
-      else if (p.age <= 23) delta = Math.min(gap, 1 + RNG.range(0, 5));
-      else if (p.age <= 26) delta = Math.min(gap, RNG.range(0, 3));
-      else if (p.age <= 29) delta = Math.round(RNG.range(-1, 1));
-      else if (p.age <= 32) delta = -Math.round(RNG.range(0, 2));
-      else if (p.age <= 35) delta = -Math.round(RNG.range(1, 3));
-      else delta = -Math.round(RNG.range(2, 5));
+      if (p.bustType === 'mental' && p.age <= 25 && ((p.morale || 70) < 55 || RNG.chance(0.42))) {
+        // Mental bust: attitude issues cause stagnation or slight regression
+        delta = -Math.round(RNG.range(0, 2.2));
+      } else if (p.lateBloomer && p.age <= 21) {
+        delta = Math.min(gap, RNG.range(2, 4.5));
+      } else if (p.lateBloomer && p.age <= 26) {
+        delta = Math.min(gap, RNG.range(5, 9.5));
+      } else if (p.lateBloomer && p.age <= 28) {
+        delta = Math.min(gap, RNG.range(1.5, 4));
+      } else if (p.age <= 23) {
+        delta = Math.min(gap, 2 + RNG.range(0.5, 6.2));
+      } else if (p.age <= 26) {
+        delta = Math.min(gap, RNG.range(0.5, 3.8));
+      } else if (p.age <= 29) {
+        delta = Math.round(RNG.range(-1, 1));
+      } else if (p.age <= 32) {
+        delta = -Math.round(RNG.range(0, 2));
+      } else if (p.age <= 35) {
+        delta = -Math.round(RNG.range(1, 3));
+      } else {
+        delta = -Math.round(RNG.range(2, 5));
+      }
 
-      if (delta > 0) delta = Math.min(gap, Math.round(delta * opp * eff * ethMul));
+      if (delta > 0) delta = Math.min(gap, Math.round(delta * opp * eff * ethMul * traitMul * mentorBonus));
       else delta = Math.round(delta * (0.75 + Math.min(1.2, mpg / 30) * 0.5));
       const before = p.ovr;
       // a good development coach squeezes a little more out of every summer
       const devMul = root.Staff ? root.Staff.coachDev(state.teams[p.team] && state.teams[p.team].coach) : 1;
-      const grown = delta > 0 ? delta * devMul : delta;
+      const grown = delta > 0 ? Math.min(gap, delta * devMul) : delta;
       p.ovr = clamp(Math.round(p.ovr + grown), 38, 97);
       const shift = p.ovr - before;
       ['ins', 'mid', 'three', 'ft', 'pass', 'handle', 'oiq', 'diq', 'pdef', 'idef', 'reb', 'spd', 'str', 'sta', 'dur'].forEach((k) => {
         p[k] = clamp((p[k] || p.ovr) + shift, 20, 99);
+        if (p.k2a && p.k2a[k] != null) {
+          p.k2a[k] = clamp(Math.round(p.k2a[k] + shift / 1.72), 25, 99);
+        }
       });
-      if (p.truePot) p.pot = clamp(Math.round(p.pot + (p.truePot - p.pot) * 0.45), p.ovr, 97);
+      if (p.truePot) p.pot = clamp(Math.round(p.pot + (p.truePot - p.pot) * 0.48), p.ovr, 97);
       else if (p.age <= 23) p.pot = clamp(Math.max(p.ovr, p.pot + Math.round(RNG.range(0, 3))), p.ovr, 97);
+      p.mentorBoost = 0;
+      p.frictionWith = null;
       p.peak = Math.max(p.peak || 0, p.ovr);
       if (p.injDays > 0) { p.injDays = Math.max(0, p.injDays - 60); }
       if (p.injDays === 0) p.injury = null;
@@ -191,7 +237,7 @@
     state.phase = 'offseason';
     state.off = { step: 'draft', drafted: false, faDone: false };
     state.date = `${state.season}-06-25`;
-    state.draftClass = makeDraftClass(state.season);
+    state.draftClass = makeDraftClass(state.season, state);
     state.playoffsDone = true;
     pushInbox(state, { type: 'season', title: `${state.season - 1}-${String(state.season).slice(2)} 赛季结束`, body: `总冠军：${finals || '-'}。选秀大会即将开始。` });
   }
@@ -240,21 +286,80 @@
   }
 
   // ---------------- draft ----------------
-  // Class strength varies year to year. Busts are produced by making the scouts
-  // wrong about a player (their board is too optimistic), never by quietly
-  // lowering him after he is drafted: a bust has to look like a bust from the
-  // inside, otherwise the draft stops being a bet.
-  function makeProspect(state, rank = 1, strength = 0.6) {
+  // Draft class quality fluctuates naturally (weak / normal / strong / historic)
+  // with anti-streak protection so big years stay genuinely rare and exciting.
+  const DRAFT_TIERS = {
+    weak: {
+      id: 'weak', label: '选秀小年', pill: 'o',
+      desc: '本届缺乏公认建队核心，乐透成材率偏低，更考验选秀眼光与中后段淘金。',
+      strength: [0.05, 0.28], topOvr: [57, 63], topPotBonus: [10, 16], blueCap: 1,
+    },
+    normal: {
+      id: 'normal', label: '均衡之年', pill: 'b',
+      desc: '头部有一两位准全明星坯子，首轮中后段与次轮藏着不少实用拼图。',
+      strength: [0.38, 0.66], topOvr: [61, 68], topPotBonus: [15, 22], blueCap: 2,
+    },
+    strong: {
+      id: 'strong', label: '选秀大年', pill: 'g',
+      desc: '前五顺位天赋出众，乐透区深度扎实，适合手握高顺位签重建。',
+      strength: [0.72, 0.90], topOvr: [65, 72], topPotBonus: [20, 26], blueCap: 3,
+    },
+    historic: {
+      id: 'historic', label: '历史级大年', pill: 'g',
+      desc: '十年一遇的超级选秀年，状元与前五可能诞生划时代超巨！',
+      strength: [0.92, 1.0], topOvr: [69, 76], topPotBonus: [23, 28], blueCap: 4,
+    },
+  };
+
+  function pickDraftTier(prevTier) {
+    const r = RNG.next();
+    // Prevent back-to-back big years
+    if (prevTier === 'strong' || prevTier === 'historic') {
+      if (r < 0.44) return DRAFT_TIERS.weak;
+      if (r < 0.94) return DRAFT_TIERS.normal;
+      return DRAFT_TIERS.strong;
+    }
+    if (prevTier === 'weak') {
+      if (r < 0.20) return DRAFT_TIERS.weak;
+      if (r < 0.68) return DRAFT_TIERS.normal;
+      if (r < 0.92) return DRAFT_TIERS.strong;
+      return DRAFT_TIERS.historic;
+    }
+    if (r < 0.32) return DRAFT_TIERS.weak;
+    if (r < 0.78) return DRAFT_TIERS.normal;
+    if (r < 0.95) return DRAFT_TIERS.strong;
+    return DRAFT_TIERS.historic;
+  }
+
+  function rollProspectTrait(isFragile) {
+    if (isFragile) return 'fragile';
+    const r = RNG.next();
+    if (r < 0.18) return 'gymrat';
+    if (r < 0.36) return 'teamfirst';
+    if (r < 0.54) return 'competitor';
+    if (r < 0.74) return 'chill';
+    if (r < 0.87) return 'leader';
+    return 'diva';
+  }
+
+  function makeProspect(state, rank = 1, tierObj = DRAFT_TIERS.normal, strength = 0.55) {
     const pos = RNG.pick(['PG', 'SG', 'SF', 'PF', 'C']);
     const h = pos === 'C' ? 82 + RNG.int(6) : pos === 'PF' ? 79 + RNG.int(5) : pos === 'SF' ? 77 + RNG.int(4) : 74 + RNG.int(4);
     const elite = Math.max(0, (60 - rank) / 59);                  // 1 -> 1, 60 -> 0
-    const top = 60 + 12 * strength;                               // weak class 64, strong 78
-    const ovr = clamp(Math.round(44 + (top - 44) * Math.pow(elite, 0.8) + RNG.range(-2.5, 2.5)), 40, 78);
-    const upside = 3 + Math.round(elite * 8 + RNG.range(0, 7));
+    const topOvr = tierObj.topOvr[0] + (tierObj.topOvr[1] - tierObj.topOvr[0]) * ((strength - tierObj.strength[0]) / Math.max(0.05, tierObj.strength[1] - tierObj.strength[0]));
+    const ovr = clamp(Math.round(43 + (topOvr - 43) * Math.pow(elite, 0.85) + RNG.range(-2.5, 2.5)), 40, 77);
+    const potTop = tierObj.topPotBonus[0] + RNG.range(0, tierObj.topPotBonus[1] - tierObj.topPotBonus[0]);
+    const upside = 3 + Math.round(Math.pow(elite, 1.15) * potTop + RNG.range(0, 6));
     const big = pos === 'C' ? 1 : pos === 'PF' ? 0.7 : 0;
     const guard = pos === 'PG' ? 1 : pos === 'SG' ? 0.8 : pos === 'SF' ? 0.4 : 0;
-    const r = (v) => clamp(Math.round(v), 22, 92);
-    const pot = clamp(ovr + upside, ovr, 96);
+    const r = (v) => clamp(Math.round(v), 22, 94);
+    const pot = clamp(ovr + upside, ovr, 97);
+    const injuryRisk = RNG.chance(0.15) ? RNG.range(0.38, 0.72) : RNG.range(0, 0.16);
+    const trait = rollProspectTrait(injuryRisk >= 0.45);
+    const workEthic = trait === 'gymrat' ? RNG.range(0.72, 0.96)
+      : trait === 'chill' ? RNG.range(0.18, 0.48)
+      : trait === 'diva' ? RNG.range(0.22, 0.65)
+      : RNG.range(0.38, 0.85);
     return {
       id: `d${state.season}-${Math.floor(RNG.next() * 1e9)}`,
       name: `${RNG.pick(FIRST)} ${RNG.pick(LAST)}`,
@@ -263,83 +368,165 @@
       exp: 0, jersey: '', photo: '', salary: 0, years: 0, opt: 0,
       ovr, pot,
       trueOvr: ovr, truePot: pot,
+      trait,
       lateBloomer: false,
-      injuryRisk: RNG.chance(0.16) ? RNG.range(0.35, 0.75) : RNG.range(0, 0.16),
-      workEthic: RNG.range(0.2, 0.9),
+      gem: false,
+      bust: false,
+      bustType: null,
+      injuryRisk,
+      workEthic,
       sq: 50,
       ins: r(ovr - 2 + big * 14), mid: r(ovr - 6), three: r(ovr + 2 - big * 24),
       ft: r(ovr - 6), pass: r(ovr - 4 + guard * 8), handle: r(ovr - 4 + guard * 9 - big * 12),
       oiq: r(ovr - 6), diq: r(ovr - 8), pdef: r(ovr - 5 + guard * 4 - big * 7),
       idef: r(ovr - 3 + big * 12), reb: r(ovr - 1 + big * 13), spd: r(ovr - 3 + guard * 7 - big * 14),
-      str: r(ovr - 2 + big * 10), sta: r(50), dur: r(64),
+      str: r(ovr - 2 + big * 10), sta: r(52), dur: r(trait === 'fragile' ? 42 : 66),
       st: { gp: 0, min: 0, pts: 0, reb: 0, ast: 0, stl: 0, blk: 0, tov: 0, fgm: 0, fga: 0, tpm: 0, tpa: 0, ftm: 0, fta: 0 },
       injDays: 0, morale: 75, rookie: true,
     };
   }
 
-  function makeDraftClass(season) {
-    const strength = RNG.range(0.05, 1);              // not every class is a good one
-    const list = [];
-    for (let i = 0; i < 60; i++) list.push(makeProspect({ season }, i + 1, strength));
+  function makeDraftClass(season, stateRef) {
+    const prevTier = stateRef && stateRef.lastDraftTier ? stateRef.lastDraftTier : null;
+    const tier = pickDraftTier(prevTier);
+    const strength = RNG.range(tier.strength[0], tier.strength[1]);
+    if (stateRef) {
+      stateRef.lastDraftTier = tier.id;
+      stateRef.draftMeta = { season, tier: tier.id, label: tier.label, pill: tier.pill, desc: tier.desc, strength };
+    }
 
-    // busts: about 1 in 5 lottery picks, at least one inside the top 6
-    const byTrue = list.slice().sort((a, b) => (b.trueOvr + b.truePot * 0.45) - (a.trueOvr + a.truePot * 0.45));
+    const list = [];
+    for (let i = 0; i < 60; i++) list.push(makeProspect({ season }, i + 1, tier, strength));
+
+    // ---- 1) High-pick busts (2-3 in lottery, incl. 1-2 in top 6) ----
+    // Three authentic bust archetypes: overhyped (raw floor drop), mental (diva/lazy), glass (injury prone).
+    const byTrue = list.slice().sort((a, b) => (b.trueOvr + b.truePot * 0.48) - (a.trueOvr + a.truePot * 0.48));
     const lottery = byTrue.slice(0, 14);
-    const nBust = 2 + (RNG.chance(0.55) ? 1 : 0);
+    const nBust = tier.id === 'weak' ? (3 + (RNG.chance(0.5) ? 1 : 0)) : (2 + (RNG.chance(0.55) ? 1 : 0));
     const busts = [];
     for (let i = 0; i < nBust; i++) {
       let cand = lottery.filter((p) => !busts.includes(p));
-      // exactly one bust comes from the top 6; the rest fall in 7-14
       if (i === 0) cand = cand.filter((p) => lottery.indexOf(p) < 6);
-      else cand = cand.filter((p) => lottery.indexOf(p) >= 6);
+      else if (i === 1 && tier.id === 'weak') cand = cand.filter((p) => lottery.indexOf(p) < 8);
+      else cand = cand.filter((p) => lottery.indexOf(p) >= 5);
       if (!cand.length) cand = lottery.filter((p) => !busts.includes(p));
       const pick = RNG.pick(cand);
       if (!pick) break;
-      pick.truePot = clamp(pick.trueOvr + 2 + Math.round(RNG.range(0, 6)), pick.trueOvr, 96);
+
+      // Remember hyped baseline before dropping true ratings
+      pick._hypedOvr = pick.trueOvr;
+      pick._hypedPot = pick.truePot;
+      const bRoll = RNG.next();
+      if (bRoll < 0.45) {
+        // Hard-skill / overhyped bust: looks like a star on tape, really a fringe bench player
+        pick.bustType = 'overhyped';
+        pick.trueOvr = clamp(Math.round(pick.trueOvr - RNG.range(9, 15)), 46, 56);
+        pick.truePot = clamp(Math.round(pick.trueOvr + RNG.range(2, 6)), pick.trueOvr, 62);
+      } else if (bRoll < 0.75) {
+        // Mental / attitude bust: diva or low work ethic, stalls or regresses
+        pick.bustType = 'mental';
+        pick.trait = RNG.chance(0.65) ? 'diva' : 'chill';
+        pick.workEthic = RNG.range(0.06, 0.20);
+        pick.trueOvr = clamp(Math.round(pick.trueOvr - RNG.range(5, 10)), 48, 59);
+        pick.truePot = clamp(Math.round(pick.trueOvr + RNG.range(1, 5)), pick.trueOvr, 65);
+      } else {
+        // Glass bust: real talent, severe durability / injury risk
+        pick.bustType = 'glass';
+        pick.trait = 'fragile';
+        pick.injuryRisk = RNG.range(0.60, 0.88);
+        pick.dur = clamp(Math.round(RNG.range(28, 44)), 24, 46);
+        pick.trueOvr = clamp(Math.round(pick.trueOvr - RNG.range(2, 6)), 53, 64);
+        pick.truePot = clamp(Math.round(pick.trueOvr + RNG.range(5, 10)), pick.trueOvr, 74);
+      }
       pick.bust = true;
       busts.push(pick);
     }
 
-    // gem: once every 2-3 classes, a second-rounder hides a franchise player
-    if (RNG.chance(0.4)) {
-      const gem = RNG.pick(byTrue.slice(24));
-      if (gem) {
-        gem.truePot = 88 + Math.round(RNG.range(0, 6));
-        gem.trueOvr = 48 + Math.round(RNG.range(0, 5));
-        gem.lateBloomer = true;
-        gem.workEthic = RNG.range(0.55, 0.9);
-        gem.sq = 38;                                   // nobody has seen it yet
+    // ---- 2) Genuine Second-Round Gems (guaranteed to project into Round 2: 31-60!) ----
+    const r2Pool = byTrue.slice(33);
+    const gems = [];
+    // Every class has 1-2 solid R2 sleepers (2K 84-90 ceiling)
+    const nSleepers = 1 + (RNG.chance(0.65) ? 1 : 0);
+    for (let i = 0; i < nSleepers; i++) {
+      const cand = r2Pool.filter((p) => !gems.includes(p));
+      if (!cand.length) break;
+      const g = RNG.pick(cand);
+      g.gem = true;
+      g.lateBloomer = RNG.chance(0.6);
+      g.trueOvr = 55 + RNG.int(6);                  // 2K 73-77 real floor
+      g.truePot = 75 + RNG.int(11);                 // 2K 85-90 real ceiling
+      g.trait = RNG.pick(['gymrat', 'teamfirst', 'competitor', 'leader']);
+      g.workEthic = RNG.range(0.70, 0.94);
+      gems.push(g);
+    }
+    // Every 2-3 classes (~45%), one second-rounder is a Jokic/Brunson-grade franchise superstar!
+    if (RNG.chance(0.45)) {
+      const cand = r2Pool.filter((p) => !gems.includes(p));
+      if (cand.length) {
+        const superGem = RNG.pick(cand);
+        superGem.gem = true;
+        superGem.superGem = true;
+        superGem.lateBloomer = true;
+        superGem.trueOvr = 54 + RNG.int(6);          // 2K 73-76 playable rookie
+        superGem.truePot = 87 + RNG.int(9);          // 2K 92-97 franchise superstar!
+        superGem.trait = RNG.pick(['gymrat', 'teamfirst', 'competitor']);
+        superGem.workEthic = RNG.range(0.78, 0.96);
+        gems.push(superGem);
       }
     }
 
-    // scouting opinion: noisy, optimistic, occasionally badly wrong
+    // ---- 3) Scouting opinion (pre-draft fog of war) ----
     for (const p of list) {
-      p.sq = clamp(Math.round(45 + RNG.range(-14, 16)), 25, 82);
+      p.sq = clamp(Math.round(48 + RNG.range(-15, 18)), 25, 84);
       const err = ((100 - p.sq) / 100) * 6;
-      const scoutOvr = clamp(Math.round(p.trueOvr + RNG.range(-err, err) * 0.6), 38, 84);
+      let scoutOvr = clamp(Math.round(p.trueOvr + RNG.range(-err, err) * 0.6), 38, 84);
       let scoutPot = clamp(Math.round(p.truePot + RNG.range(-err, err)), scoutOvr, 97);
+
       if (p.bust) {
-        scoutPot = clamp(p.truePot + 10 + Math.round(RNG.range(0, 7)), scoutOvr, 95);
-        p.sq = 45;
+        // Busts look like genuine lottery stars on pre-draft boards!
+        scoutOvr = clamp(Math.round((p._hypedOvr || 64) + RNG.range(-2, 3)), 58, 76);
+        scoutPot = clamp(Math.round((p._hypedPot || 82) + RNG.range(2, 8)), Math.max(78, scoutOvr + 10), 96);
+        p.sq = clamp(Math.round(38 + RNG.range(0, 14)), 34, 54);
+        delete p._hypedOvr; delete p._hypedPot;
+      } else if (p.gem) {
+        // Second-round gems stay genuinely undervalued so AI doesn't snatch them in Round 1!
+        scoutOvr = clamp(44 + RNG.int(6), 42, 50);
+        scoutPot = clamp(54 + RNG.int(9), scoutOvr + 6, 63);
+        p.sq = clamp(Math.round(28 + RNG.range(0, 14)), 26, 44);
       }
-      if (p.lateBloomer) scoutPot = clamp(p.truePot - 14 - Math.round(RNG.range(0, 8)), scoutOvr, 97);
       p.ovr = scoutOvr;
       p.pot = Math.max(scoutPot, scoutOvr);
     }
 
-    // blue-chip cap: at most 2-3 future stars a year
+    // Blue-chip display cap aligned to the class tier
     const ranked = list.slice().sort((a, b) => b.pot - a.pot);
     let blue = 0;
     for (const p of ranked) {
-      if (p.pot >= 88) {
+      if (p.pot >= 86) {
         blue++;
-        if (blue > 2 + (strength > 0.7 ? 1 : 0)) p.pot = 84 + Math.round(RNG.range(0, 3));
+        if (blue > tier.blueCap) p.pot = clamp(81 + Math.round(RNG.range(0, 4)), p.ovr, 85);
       }
     }
 
-    const keyed = list.map((p) => ({ p, k: p.ovr + p.pot * 0.42 + RNG.range(-2.5, 2.5) }));
+    const keyed = list.map((p) => ({ p, k: p.ovr * 0.55 + p.pot * 0.45 + RNG.range(-2.2, 2.2) }));
     keyed.sort((a, b) => b.k - a.k);
     return keyed.map((x, i) => ({ ...x.p, rank: i + 1, scout: null }));
+  }
+
+  // Called the moment a prospect is drafted: partial reveal of real NBA readiness (trueOvr)
+  // so overhyped busts flash warning signs immediately and R2 gems flash surprising game!
+  function revealDrafted(p) {
+    if (!p) return;
+    if (p.trueOvr != null && p.trueOvr !== p.ovr) {
+      const shift = Math.round((p.trueOvr - p.ovr) * 0.7);
+      p.ovr = clamp(p.ovr + shift, 38, 97);
+      ['ins', 'mid', 'three', 'ft', 'pass', 'handle', 'oiq', 'diq', 'pdef', 'idef', 'reb', 'spd', 'str', 'sta', 'dur'].forEach((k) => {
+        p[k] = clamp(Math.round((p[k] || p.ovr) + shift), 20, 99);
+      });
+    }
+    if (p.truePot != null) {
+      p.pot = clamp(Math.round(p.pot + (p.truePot - p.pot) * 0.25), p.ovr, 97);
+    }
   }
 
   function draftOrder(state) {
@@ -376,12 +563,28 @@
     return w - young * 1.3 + old * 0.8;
   }
 
+  function pickDraftProspect(state, owner, pool, posTaken) {
+    if (!pool || !pool.length) return null;
+    const scoutR = root.Scout ? root.Scout.staffRating(state, owner) : 70;
+    const taken = (posTaken && (posTaken[owner] || (posTaken[owner] = {}))) || {};
+    const noise = ((100 - scoutR) / 100) * 7;
+    const scored = pool.slice(0, 20).map((p) => {
+      let v = p.ovr * 0.4 + p.pot * 0.6 + RNG.range(-noise, noise);
+      v += needWeight(state, owner, p.pos);
+      v -= (taken[p.pos] || 0) * 4;
+      v -= (p.injuryRisk || 0) * 3;
+      v += p.age <= 19 ? 0.8 : 0;
+      return { p, v };
+    }).sort((a, b) => b.v - a.v);
+    return scored[0] ? scored[0].p : pool[0];
+  }
+
   function runDraft(state, userPicks, autoAll = false) {
-    if (!state.draftClass) state.draftClass = makeDraftClass(state.season);
+    if (!state.draftClass) state.draftClass = makeDraftClass(state.season, state);
     const order = draftOrder(state);
     const results = [];
     const posTaken = {};
-    let pool = state.draftClass.slice().sort((a, b) => b.pot - a.pot);
+    let pool = state.draftClass.slice().sort((a, b) => (b.ovr * 0.45 + b.pot * 0.55) - (a.ovr * 0.45 + a.pot * 0.55));
     let slot = 1;
     for (let round = 1; round <= 2; round++) {
       for (let i = 0; i < 30; i++) {
@@ -392,22 +595,7 @@
         let prospect;
         const isUser = owner === state.userTeam;
         if (isUser && !autoAll) prospect = state.pendingPick;   // set by UI
-        if (!prospect) {
-          // AI: shortlist by scouted talent, then bend it toward roster need.
-          // A better scouting staff simply evaluates the same board with less noise.
-          const scoutR = root.Scout.staffRating(state, owner);
-          const taken = posTaken[owner] || (posTaken[owner] = {});
-          const noise = ((100 - scoutR) / 100) * 7;
-          const scored = pool.slice(0, 20).map((p) => {
-            let v = p.ovr * 0.4 + p.pot * 0.6 + RNG.range(-noise, noise);
-            v += needWeight(state, owner, p.pos);
-            v -= (taken[p.pos] || 0) * 4;
-            v -= (p.injuryRisk || 0) * 3;
-            v += p.age <= 19 ? 0.8 : 0;
-            return { p, v };
-          }).sort((a, b) => b.v - a.v);
-          prospect = scored[0].p;
-        }
+        if (!prospect) prospect = pickDraftProspect(state, owner, pool, posTaken);
         if (!prospect) break;
         const taken = posTaken[owner] || (posTaken[owner] = {});
         taken[prospect.pos] = (taken[prospect.pos] || 0) + 1;
@@ -417,6 +605,9 @@
         prospect.salary = Math.round((round === 1 ? 13500000 * Math.pow(0.94, slot - 1) : 2400000 * Math.pow(0.96, slot - 31)) / 1000) * 1000;
         prospect.opt = round === 1 ? 2 : 0;
         prospect.rookie = true;
+        prospect.draftSlot = slot;
+        prospect.draftYear = state.season;
+        revealDrafted(prospect);
         state.players.push(prospect);
         if (pick) pick.used = true;
         results.push({ slot, round, owner, prospect });
@@ -716,7 +907,7 @@
   function refreshStaffMarket(state, force) {
     if (!root.Staff) return [];
     const last = state.staffMarketAt || '';
-    if (!force && last && root.League.diffDays(state.date, last) < 30 && (state.staffMarket || []).length) return state.staffMarket;
+    if (!force && last && root.League.diffDays(last, state.date) < 30 && (state.staffMarket || []).length) return state.staffMarket;
     state.staffMarket = root.Staff.makeMarket(state, RNG, 5, 5);
     state.staffMarketAt = state.date;
     return state.staffMarket;
@@ -1307,12 +1498,35 @@
     const morale = p.morale == null ? 70 : p.morale;
 
     if (type === 'soothe') {
-      const boost = 3 + Math.max(0, 60 - morale) * 0.12;
+      const tr = p.trait || (root.Condition ? root.Condition.assignTrait(p) : 'teamfirst');
+      let mul = 1.0;
+      let flavor = `你私下聊了聊，${p.name} 的情绪缓和了一些`;
+      if (tr === 'diva') {
+        mul = 0.55;
+        flavor = `${p.name}（刺头）不太吃空口安抚这一套，更看重实际时间与球权承诺`;
+      } else if (tr === 'chill' || tr === 'teamfirst') {
+        mul = 1.35;
+        flavor = `${p.name} 很好说话，表示完全理解球队安排`;
+        p.frictionWith = null;
+      } else if (tr === 'competitor') {
+        const t = state.teams[p.team];
+        const losing = t && (t.wins + t.losses >= 5) && (t.wins / (t.wins + t.losses) < 0.45);
+        if (losing) {
+          mul = 0.70;
+          flavor = `${p.name}（好胜派）情绪略有平复，但直言“我只想赢球”`;
+        }
+      } else if (tr === 'leader') {
+        mul = 1.25;
+        flavor = `${p.name}（更衣室领袖）点点头，表示会继续帮球队稳住更衣室`;
+        p.frictionWith = null;
+      }
+      const boost = Math.max(1, (3 + Math.max(0, 60 - morale) * 0.12) * mul);
       p.moraleMod = Math.min(10, (p.moraleMod || 0) + boost);
       p.lastTalk = state.date;
       p.morale = root.Core.clamp((p.morale || 70) + Math.round(boost), 0, 100);
+      if (p.frictionWith && mul >= 1) p.frictionWith = null;
       state.transactions.unshift({ date: state.date, type: '谈话', text: `${p.name}：安抚（士气 +${boost.toFixed(0)}）` });
-      return { ok: true, msg: `你私下聊了聊，${p.name} 的情绪缓和了一些（士气 +${boost.toFixed(0)}）。` };
+      return { ok: true, msg: `${flavor}（士气 +${boost.toFixed(0)}）。` };
     }
 
     const plan = promisePlan(state, p, type);
@@ -1364,9 +1578,28 @@
     }
   }
 
+  function waivePlayer(state, playerId) {
+    const p = state.players.find((x) => x.id === playerId);
+    if (!p || !p.team) return { ok: false, msg: '球员不在阵容中' };
+    const team = p.team;
+    const sal = p.salary || 0;
+    const yrs = Math.max(1, p.years || 1);
+    if (sal > 0) {
+      state.teams[team].dead = state.teams[team].dead || [];
+      state.teams[team].dead.push({ amount: sal, years: yrs, from: p.name, note: '裁员死钱' });
+    }
+    p.team = null; p.salary = 0; p.years = 0; p.opt = 0; p.birdTeam = null;
+    p.waived = true; p.waivedAt = state.date; p.restNextGame = false;
+    state.transactions.unshift({
+      date: state.date, type: '裁员',
+      text: `${team} 裁掉 ${p.name}${sal > 0 ? `（死钱 ${root.Core.fmtM(sal)} × ${yrs} 年）` : ''}`,
+    });
+    return { ok: true };
+  }
+
   // ---------------- trade window ----------------
   function setDeadline(state) {
-    state.deadline = `${state.season - 1}-02-05`;
+    state.deadline = `${state.season}-02-05`;
   }
 
   function tradeBlocked(state) {
@@ -1547,9 +1780,14 @@
     for (const p of state.players) {
       if (p.opt === 1 && p.years === 1) { p.team = null; p.salary = 0; p.years = 0; p.opt = 0; }
     }
-    // 2) trim over 15
+    // 2) trim over 15 (protect young rookies & high-potential players instead of cutting 2nd-rounders on Day 1)
+    const keepScore = (p) => (p.ovr || 50)
+      + ((p.exp || 0) <= 1 ? 14 : 0)
+      + ((p.age || 25) <= 22 ? 12 : (p.age || 25) <= 24 ? 6 : 0)
+      + Math.max(0, (p.pot || p.ovr || 50) - (p.ovr || 50)) * 0.45
+      - ((p.age || 25) >= 32 && (p.ovr || 50) < 62 ? 8 : 0);
     for (const abbr of Object.keys(state.teams)) {
-      const roster = state.players.filter((p) => p.team === abbr && !p.retired).sort((a, b) => a.ovr - b.ovr);
+      const roster = state.players.filter((p) => p.team === abbr && !p.retired).sort((a, b) => keepScore(a) - keepScore(b));
       let guard = 0;
       while (roster.length > 15 && guard++ < 30) {
         const cut = roster.shift();
@@ -1572,17 +1810,55 @@
       }
     }
     for (const p of state.players) { if (!p.team) p.birdTeam = null; }
+    // tick down dead cap & clear season-only flags
+    for (const t of Object.values(state.teams)) {
+      if (t.dead && t.dead.length) {
+        t.dead.forEach((d) => { d.years = (d.years || 1) - 1; });
+        t.dead = t.dead.filter((d) => d.years > 0);
+      }
+      t.hardCap = null;
+      t.recent = [];
+      t.lastGameDate = null;
+      t.wins = 0; t.losses = 0; t.pf = 0; t.pa = 0; t.streak = 0;
+    }
     state.season += 1;
     state.phase = 'regular';
     state.date = `${state.season - 1}-10-20`;
     setDeadline(state);
     state.offers = [];
+    state.nego = [];
     state.playoffs = null;
     state.off = null;
+    state._board = null;
+    state._boardKey = null;
+    // keep draft pick ledger populated 5 years out so long careers never run dry
+    const abbrs = Object.keys(state.teams);
+    for (let yr = state.season; yr <= state.season + 5; yr++) {
+      for (const round of [1, 2]) {
+        for (const abbr of abbrs) {
+          const exists = state.picks.some((pk) => pk.year === yr && pk.round === round && pk.orig === abbr);
+          if (!exists) {
+            state.picks.push({
+              id: `${yr}-${round}-${abbr}`, year: yr, round, orig: abbr, owner: abbr,
+              prot: null, swap: null, note: '', simplified: true,
+            });
+          }
+        }
+      }
+    }
+    const zeroLine = () => ({ gp: 0, min: 0, pts: 0, reb: 0, ast: 0, stl: 0, blk: 0, tov: 0, fgm: 0, fga: 0, tpm: 0, tpa: 0, ftm: 0, fta: 0 });
     state.games = root.League.buildSchedule(Object.values(state.teams).map((t) => ({ ...t, abbr: t.abbr })), state.date);
-    Object.values(state.teams).forEach((t) => { t.wins = 0; t.losses = 0; t.pf = 0; t.pa = 0; t.streak = 0; });
     state.players.forEach((p) => {
-      p.st = { gp: 0, min: 0, pts: 0, reb: 0, ast: 0, stl: 0, blk: 0, tov: 0, fgm: 0, fga: 0, tpm: 0, tpa: 0, ftm: 0, fta: 0 };
+      p.st = zeroLine();
+      p.pst = zeroLine();
+      p.fst = zeroLine();
+      p.fatigue = 0;
+      p.recent = [];
+      p.form = 0;
+      p.restNextGame = false;
+      p.noPlayoffs = false;
+      p.buyoutFrom = null;
+      p.buyoutSeason = null;
     });
     // keep the talent pool from inflating forever: unsigned veterans drift out
     const active = state.players.filter((p) => !p.retired);
@@ -1595,9 +1871,9 @@
   }
 
   root.Office = {
-    finishSeason, makeDraftClass, draftOrder, runDraft, listFreeAgents, askingPrice,
+    finishSeason, makeDraftClass, revealDrafted, DRAFT_TIERS, draftOrder, runDraft, pickDraftProspect, listFreeAgents, askingPrice,
     signPlayer, aiFreeAgency, tradeLegal, evaluateTrade, executeTrade, assetValue,
-    aiTradeOffer, startNewSeason, pushInbox,
+    aiTradeOffer, startNewSeason, pushInbox, waivePlayer,
     setDeadline, tradeBlocked, daysToDeadline, pruneOffers, draftSlot, draftBoard, pickAssetValue,
     openNegotiation, raiseOffer, withdrawOffer, tickNegotiations, negoFor, rivalPool,
     writeStory, localizeTx,

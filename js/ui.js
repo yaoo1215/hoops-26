@@ -45,42 +45,199 @@
   const ovrCls = (o) => (o >= 90 ? 's' : o >= 82 ? 'a' : 'b');
   const phaseName = { regular: '常规赛', playoffs: '季后赛', offseason: '休赛期' };
 
-  // ---------------- persistence ----------------
-  function save() {
+  // ---------------- persistence (multi-slot IndexedDB + localStorage fallback) ----------------
+  const SLOTS = [
+    { id: 'auto', name: '自动存档' },
+    { id: 'slot1', name: '存档槽 1' },
+    { id: 'slot2', name: '存档槽 2' },
+    { id: 'slot3', name: '存档槽 3' },
+  ];
+  let activeSlot = (function () {
+    try { return localStorage.getItem('nbagm.activeSlot') || 'auto'; } catch (e) { return 'auto'; }
+  })();
+  let shotChartOn = true;
+
+  const SaveDB = (function () {
+    const DB_NAME = 'nbagm_db';
+    const STORE = 'saves';
+    let dbPromise = null;
+    function open() {
+      if (dbPromise) return dbPromise;
+      if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+      dbPromise = new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(DB_NAME, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch (e) { resolve(null); }
+      });
+      return dbPromise;
+    }
+    async function put(slotId, jsonStr) {
+      const db = await open();
+      if (db) {
+        const ok = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(STORE, 'readwrite');
+            tx.objectStore(STORE).put(jsonStr, slotId);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          } catch (e) { resolve(false); }
+        });
+        if (ok) return true;
+      }
+      try { localStorage.setItem(`nbagm.slot.${slotId}`, jsonStr); return true; } catch (e) { return false; }
+    }
+    async function get(slotId) {
+      const db = await open();
+      if (db) {
+        const val = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(STORE, 'readonly');
+            const req = tx.objectStore(STORE).get(slotId);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+          } catch (e) { resolve(null); }
+        });
+        if (val) return val;
+      }
+      try {
+        return localStorage.getItem(`nbagm.slot.${slotId}`) || (slotId === 'auto' ? localStorage.getItem('nbagm.save') : null);
+      } catch (e) { return null; }
+    }
+    async function del(slotId) {
+      const db = await open();
+      if (db) {
+        await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(STORE, 'readwrite');
+            tx.objectStore(STORE).delete(slotId);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          } catch (e) { resolve(); }
+        });
+      }
+      try {
+        localStorage.removeItem(`nbagm.slot.${slotId}`);
+        if (slotId === 'auto') { localStorage.removeItem('nbagm.save'); localStorage.removeItem('nbagm.savedAt'); }
+      } catch (e) { /* ignore */ }
+    }
+    return { put, get, del };
+  })();
+
+  function getSlotMeta() {
+    try { return JSON.parse(localStorage.getItem('nbagm.slotMeta') || '{}') || {}; } catch (e) { return {}; }
+  }
+  function setSlotMeta(slotId, meta) {
+    try {
+      const all = getSlotMeta();
+      if (meta) all[slotId] = meta;
+      else delete all[slotId];
+      localStorage.setItem('nbagm.slotMeta', JSON.stringify(all));
+    } catch (e) { /* ignore */ }
+  }
+  function setActiveSlot(slotId) {
+    activeSlot = slotId;
+    try { localStorage.setItem('nbagm.activeSlot', slotId); } catch (e) { /* ignore */ }
+  }
+  function nowStamp() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function save(slotId) {
+    if (!state) return;
+    const target = slotId || activeSlot || 'auto';
     try {
       state._rng = RNG.state;
-      localStorage.setItem('nbagm.save', JSON.stringify(state));
-      try {
-        const d = new Date();
-        const pad = (n) => String(n).padStart(2, '0');
-        localStorage.setItem('nbagm.savedAt', `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`);
-      } catch (e) { /* ignore */ }
+      const raw = JSON.stringify(state);
+      const t = state.teams[state.userTeam] || {};
+      const stamp = nowStamp();
+      setSlotMeta(target, {
+        team: state.userTeam,
+        wins: t.wins || 0,
+        losses: t.losses || 0,
+        season: state.season,
+        date: state.date,
+        phase: state.phase,
+        bytes: raw.length,
+        at: stamp,
+      });
+      SaveDB.put(target, raw).then((ok) => {
+        if (!ok) toast('存档空间不足，请导出 JSON 备份', 'err');
+      });
+      // keep legacy key updated when small enough for instant sync fallback
+      if (target === 'auto' && raw.length < 3500000) {
+        try {
+          localStorage.setItem('nbagm.save', raw);
+          localStorage.setItem('nbagm.savedAt', stamp);
+        } catch (e) { /* IndexedDB holds it */ }
+      }
     } catch (e) { console.warn('save failed', e); }
   }
-  function load() {
-    const raw = localStorage.getItem('nbagm.save');
+
+  async function load(slotId) {
+    const target = slotId || activeSlot || 'auto';
+    const raw = await SaveDB.get(target);
     if (!raw) return false;
     try {
       state = JSON.parse(raw);
       if (state._rng) RNG.state = state._rng;
-      if (state.lastGame) lastGame = state.lastGame;   // "上一场" survives a reload
+      if (window.Condition && window.Condition.ensureFields) window.Condition.ensureFields(state);
+      lastGame = state.lastGame || null;
+      live = null;
+      draft = null;
+      setActiveSlot(target);
+      // ensure slot metadata is synced on legacy migration
+      const t = state.teams[state.userTeam] || {};
+      if (!getSlotMeta()[target]) {
+        setSlotMeta(target, {
+          team: state.userTeam, wins: t.wins || 0, losses: t.losses || 0,
+          season: state.season, date: state.date, phase: state.phase,
+          bytes: raw.length, at: localStorage.getItem('nbagm.savedAt') || nowStamp(),
+        });
+      }
       return true;
     } catch { return false; }
   }
 
   // ---------------- boot ----------------
-  function boot() {
-    if (!load()) return pickTeam();
+  async function boot() {
+    if (!(await load(activeSlot))) {
+      if (activeSlot !== 'auto' && (await load('auto'))) { render(); return; }
+      return pickTeam();
+    }
     render();
   }
 
   function pickTeam() {
     $('#datebox').innerHTML = '';
-    ['#advance', '#btnSave', '#btnMenu'].forEach((id) => { const el = document.querySelector(id); if (el) el.style.display = 'none'; });
+    ['#advGroup', '#btnSave', '#btnMenu'].forEach((id) => { const el = document.querySelector(id); if (el) el.style.display = 'none'; });
     const list = DATA.teams.slice().sort((a, b) => a.name.localeCompare(b.name));
+    const meta = getSlotMeta();
+    const existing = SLOTS.filter((s) => meta[s.id]);
     $('#app').innerHTML = `
-      <div class="card" style="max-width:900px;margin:40px auto">
-        <h3>选择你的球队</h3>
+      ${existing.length ? `<div class="card" style="max-width:900px;margin:28px auto 0">
+        <h3>读取已有存档</h3>
+        ${existing.map((s) => {
+          const m = meta[s.id];
+          return `<div class="slotcard">
+            <div class="row" style="gap:10px">
+              <img src="assets/logos/${m.team}.png" style="width:26px;height:26px;object-fit:contain">
+              <div><b>${s.name} · ${zt(m.team)}</b> <span class="mono small muted">${m.wins}-${m.losses}</span>
+                <div class="tiny muted">${m.season - 1}-${String(m.season).slice(2)} · ${m.date} · 保存于 ${m.at || '-'}</div></div>
+            </div>
+            <button class="btn sm primary" data-act="slotLoad" data-slot="${s.id}">继续游玩</button>
+          </div>`;
+        }).join('')}
+      </div>` : ''}
+      <div class="card" style="max-width:900px;margin:24px auto">
+        <h3>选择你的球队（新建生涯）</h3>
         <p class="muted" style="margin-top:-4px">2026-27 赛季真实名单 · 82 场常规赛 · 交易 / 选秀 / 自由市场全开</p>
         <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(190px,1fr));margin-top:16px">
           ${list.map((t) => `
@@ -93,12 +250,15 @@
   }
 
   function newGame(team) {
-    // every career gets its own seed, otherwise rookie classes are identical
     const seedNum = (Date.now() ^ Math.floor(Math.random() * 1e9)) >>> 0;
     state = L.newLeague(DATA, team, seedNum);
+    if (window.Condition && window.Condition.ensureFields) window.Condition.ensureFields(state);
     RNG.seed(state.seed + 7);
     lastGame = null;
-    save();
+    live = null;
+    draft = null;
+    view = 'dashboard';
+    save(activeSlot);
     render();
   }
 
@@ -158,32 +318,79 @@
   }
 
   function showMenu() {
-    const info = saveInfo();
+    const allMeta = getSlotMeta();
+    const curSlotObj = SLOTS.find((s) => s.id === activeSlot) || SLOTS[0];
     $('#modal').classList.remove('hidden');
-    $('#modal').innerHTML = `<div class="box" style="max-width:520px">
+    $('#modal').innerHTML = `<div class="box" style="max-width:600px">
       <button class="x" data-act="closeModal">×</button>
       <h2 style="margin:0 0 4px">存档 / 设置</h2>
-      <div class="muted small">进度自动存在这台设备的浏览器里。换手机、换浏览器、清缓存都会丢，想带走就导出。</div>
-      <div class="card" style="background:#0e1522;margin-top:14px">
-        <div class="row" style="justify-content:space-between"><span>当前存档</span>
-          <span class="mono small">${info.bytes ? `${(info.bytes / 1024).toFixed(0)} KB · ${info.at || '未记录'}` : '无'}</span></div>
-        <div class="row" style="justify-content:space-between;margin-top:6px"><span>赛季</span>
-          <span class="mono small">${state.season - 1}-${String(state.season).slice(2)} · ${state.date}</span></div>
+      <div class="muted small">已启用 IndexedDB 多槽位本地存档（突破 5MB 限制，支持多支球队并行开档）。换设备可导出 JSON。</div>
+      <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center">
+        <span class="small muted">当前槽位：<b style="color:var(--fg)">${curSlotObj.name}</b> · ${state.season - 1}-${String(state.season).slice(2)} · ${state.date}</span>
+        <button class="btn sm ${Court && Court.isSoundOn() ? '' : 'ghost'}" data-act="toggleSound">${Court && Court.isSoundOn() ? '🔊 赛场音效：开' : '🔇 赛场音效：关'}</button>
+      </div>
+      <div style="margin-top:10px">
+        ${SLOTS.map((s) => {
+          const m = allMeta[s.id];
+          const isCur = s.id === activeSlot;
+          return `<div class="slotcard ${isCur ? 'active' : ''}">
+            <div class="row" style="gap:10px;min-width:0">
+              ${m ? `<img src="assets/logos/${m.team}.png" style="width:26px;height:26px;object-fit:contain">` : '<span style="width:26px;text-align:center;color:var(--muted)">—</span>'}
+              <div style="min-width:0">
+                <div class="small"><b>${s.name}</b>${isCur ? ' <span class="pill b">当前</span>' : ''}${m ? ` · ${zt(m.team)} <span class="mono muted">${m.wins}-${m.losses}</span>` : ' <span class="muted">空槽位</span>'}</div>
+                <div class="tiny muted">${m ? `${m.season - 1}-${String(m.season).slice(2)} · ${m.date} · ${(m.bytes / 1024).toFixed(0)} KB · ${m.at || ''}` : '可保存当前进度至此槽位'}</div>
+              </div>
+            </div>
+            <div class="row" style="gap:6px;flex:none">
+              <button class="btn sm" data-act="slotSave" data-slot="${s.id}">存至此槽</button>
+              ${m ? `<button class="btn sm ghost" data-act="slotLoad" data-slot="${s.id}">读取</button>` : ''}
+              ${m ? `<button class="btn sm ghost" data-act="slotDel" data-slot="${s.id}" style="color:var(--loss)">删</button>` : ''}
+            </div>
+          </div>`;
+        }).join('')}
       </div>
       <div class="row" style="margin-top:14px;gap:8px;flex-wrap:wrap">
-        <button class="btn" data-act="saveNow">立即保存</button>
-        <button class="btn ghost" data-act="exportSave">导出存档</button>
-        <label class="btn ghost" style="cursor:pointer;margin:0">导入存档
+        <button class="btn" data-act="saveNow">立即保存当前槽</button>
+        <button class="btn ghost" data-act="exportSave">导出 JSON 存档</button>
+        <label class="btn ghost" style="cursor:pointer;margin:0">导入 JSON 存档
           <input type="file" accept="application/json,.json" id="importInput" style="display:none">
         </label>
       </div>
       <div class="tiny muted" style="margin-top:12px">快捷键：空格 = 推进一天 · Esc = 关闭弹窗</div>
-      <div class="row" style="margin-top:18px;justify-content:flex-end">
-        <button class="btn ghost" data-act="resetSave" style="color:var(--loss)">放弃进度，重新选队</button>
+      <div class="row" style="margin-top:16px;justify-content:flex-end">
+        <button class="btn ghost" data-act="newCareer" style="color:var(--accent)">新建生涯（选择其他球队）</button>
       </div>
     </div>`;
     const inp = document.getElementById('importInput');
     if (inp) inp.addEventListener('change', (e) => { if (e.target.files && e.target.files[0]) importSave(e.target.files[0]); });
+  }
+
+  function renderFastMenu() {
+    const menu = document.getElementById('fastMenu');
+    if (!menu || !state) return;
+    let items = [];
+    if (state.phase === 'regular') {
+      items = [
+        ['fastWeek', '推进 1 周', '7 天'],
+        ['jumpGame', '到下一场比赛', '停在比赛日'],
+        ['fastDeadline', '到交易截止日', state.deadline || ''],
+        ['fastRegEnd', '模拟完常规赛', '进入季后赛'],
+      ];
+    } else if (state.phase === 'playoffs') {
+      items = [
+        ['fast3', '推进 3 天', '跳过间歇'],
+        ['fastNextPlayoff', '到下一场季后赛', '我的系列赛'],
+        ['fastPlayoffRound', '模拟完当前轮次', ''],
+        ['fastPlayoffsEnd', '模拟完季后赛', '决出总冠军'],
+      ];
+    } else if (state.phase === 'offseason' && state.off && state.off.step === 'fa') {
+      items = [
+        ['fast3', '推进 3 天', '结算报价谈判'],
+        ['fastWeek', '推进 1 周', '7 天'],
+      ];
+    }
+    menu.innerHTML = items.map(([act, label, hint]) =>
+      `<button data-act="${act}"><span>${label}</span><span class="muted">${hint}</span></button>`).join('');
   }
 
   function render() {
@@ -197,7 +404,10 @@
     ];
     $('#nav').innerHTML = nav.map(([k, n]) => `<button data-act="view" data-view="${k}" class="${view === k ? 'on' : ''}">${n}</button>`).join('');
     $('#datebox').innerHTML = `<b>${state.date}</b><span>${state.season - 1}-${String(state.season).slice(2)} 赛季 · ${phaseName[state.phase]}${state.phase === 'offseason' && state.off ? ' · ' + (state.off.step === 'draft' ? '选秀' : '自由市场') : ''}</span>`;
-    $('#advance').style.display = state.phase === 'offseason' ? 'none' : '';
+    const hideAdv = state.phase === 'offseason' && state.off && state.off.step === 'draft';
+    const advGroup = document.getElementById('advGroup');
+    if (advGroup) advGroup.style.display = hideAdv ? 'none' : '';
+    renderFastMenu();
     document.getElementById('btnSave').style.display = '';
     document.getElementById('btnMenu').style.display = '';
 
@@ -236,9 +446,9 @@
         <div class="nextgame" style="--tc:${t.color}">
           <div class="lg">
             <img src="assets/logos/${t.abbr}.png">
-            <div>
-              <div class="vs">${ng ? (ng.home === t.abbr ? '主场' : '客场') : po ? '季后赛' : '——'}</div>
-              <h2>${ng ? opponents(ng) : po ? zt(po.a === t.abbr ? po.b : po.a) : (state.phase === 'playoffs' ? '季后赛进行中' : '赛季结束')}</h2>
+            <div style="min-width:0">
+              <div class="vs">${ng ? (ng.home === t.abbr ? '主场迎战' : '客场挑战') : po ? '季后赛' : '——'}</div>
+              <h2>${ng ? `${ng.home === t.abbr ? 'vs ' : '@ '}${opponents(ng)}` : po ? `vs ${zt(po.a === t.abbr ? po.b : po.a)}` : (state.phase === 'playoffs' ? '季后赛进行中' : '赛季结束')}</h2>
               <div class="muted small">${ng ? `今天 ${state.date} · 下一场 ${ng.date}${ng.date === state.date ? '（就是今天）' : `（${L.diffDays(state.date, ng.date)} 天后）`} · 本季第 ${seasonSeries(ng)} 次交手` : po ? `系列赛 ${po.wa}-${po.wb} · ${po.best === 1 ? '一场定胜负' : '七场四胜'}` : `今天 ${state.date}`}</div>
             </div>
             ${(ng || po) ? `<img src="assets/logos/${ng ? (ng.home === t.abbr ? ng.away : ng.home) : (po.a === t.abbr ? po.b : po.a)}.png" style="margin-left:auto">` : ''}
@@ -252,6 +462,8 @@
           <div style="margin-top:14px" class="row">
             ${ng ? `<button class="btn sm primary" data-act="liveGame">进场观看：自己换人</button>` : ''}
             ${ng ? `<button class="btn sm ghost" data-act="jumpGame">推进到下一场</button>` : ''}
+            ${!ng && po ? `<button class="btn sm primary" data-act="livePlayoff">季后赛进场执教</button>` : ''}
+            ${!ng && po ? `<button class="btn sm ghost" data-act="fastNextPlayoff">推进到下场季后赛</button>` : ''}
             ${lastGame ? `<button class="btn sm ghost" data-act="view" data-view="game">上一场：${lastGame.game.hs}-${lastGame.game.as} 查看 →</button>` : ''}
           </div>
         </div>
@@ -377,6 +589,7 @@
     const planned = [...mins.values()].reduce((a, b) => a + b, 0);
     const avgFat = roster.length ? roster.reduce((a, p) => a + (p.fatigue || 0), 0) / roster.length : 0;
     const over = Math.abs(planned - 240) > 1.5;
+    const room = window.Condition && window.Condition.roomProfile ? window.Condition.roomProfile(roster) : null;
 
     return `
     <div class="card" style="margin-bottom:14px">
@@ -385,11 +598,12 @@
         <div class="row" style="gap:14px;flex-wrap:wrap">
           <span class="small muted">计划分钟 <b class="mono" style="color:${over ? 'var(--loss)' : 'var(--fg)'}">${planned.toFixed(0)}/240</b></span>
           <span class="small muted">平均疲劳 <b class="mono" style="color:${fatigueColor(avgFat)}">${avgFat.toFixed(0)}</b></span>
-          <span class="small muted">更衣室 <b class="mono" style="color:${moraleColor(t.chemistry || 70)}">${t.chemistry || 70}</b></span>
+          <span class="small muted">更衣室 <b class="mono" style="color:${moraleColor(t.chemistry || 70)}">${t.chemistry || 70}</b>${room ? ` <span class="pill ${room.conflict ? 'r' : 'g'}">${room.mood}</span>` : ''}</span>
           <button class="btn sm ${manualOn ? '' : 'ghost'}" data-act="rotAuto">${manualOn ? '恢复自动轮换' : '自动轮换中'}</button>
           <button class="btn sm" data-act="tactics">战术板</button>
         </div>
       </div>
+      ${room ? `<div class="tiny muted" style="margin-top:6px">性格结构：领袖 ${room.leaders.length} 人 · 团队润滑 ${room.glues.length} 人 · 刺头 ${room.divas.length} 人${room.mentors.length ? ` · 导师老将 ${room.mentors.length} 人（22 岁以下新秀成长 +12%）` : ''}</div>` : ''}
       ${over ? '<div class="tiny" style="color:var(--loss);margin-top:6px">分钟总数不等于 240，系统会按比例缩放。建议补足或削减。</div>' : ''}
     </div>
     <div class="card">
@@ -405,8 +619,9 @@
         const fat = p.fatigue || 0;
         const mor = p.morale == null ? 70 : p.morale;
         const cap = Core.capacityOf(p);
+        const tr = window.Condition && window.Condition.traitOf ? window.Condition.traitOf(p) : null;
         return `<tr class="click" data-act="player" data-id="${p.id}">
-          <td><b>${esc(zn(p))}</b>${p.exp === 0 ? ' <span class="pill b">新秀</span>' : ''}${p.tradeRequest ? ' <span class="pill r">申请交易</span>' : ''}${p.promise ? ` <span class="pill b" title="${esc(p.promise.label)}">承诺</span>` : ''}${p.injDays > 0 ? `<span class="pill ${Injury.isOut(p) ? 'r' : 'o'}" title="${esc(Injury.label(p))}">${Injury.isOut(p) ? '重伤' : '轻伤'} ${p.injDays}天</span>` : ''}</td>
+          <td><b>${esc(zn(p))}</b>${tr ? ` <span class="pill ${tr.pill}" title="${esc(tr.short)}">${tr.icon} ${tr.name}</span>` : ''}${p.exp === 0 ? ' <span class="pill b">新秀</span>' : ''}${p.tradeRequest ? ' <span class="pill r">申请交易</span>' : ''}${p.frictionWith ? ` <span class="pill r" title="与 ${esc(zn(p.frictionWith))} 存在摩擦">摩擦</span>` : ''}${p.promise ? ` <span class="pill b" title="${esc(p.promise.label)}">承诺</span>` : ''}${p.injDays > 0 ? `<span class="pill ${Injury.isOut(p) ? 'r' : 'o'}" title="${esc(Injury.label(p))}">${Injury.isOut(p) ? '重伤' : '轻伤'} ${p.injDays}天</span>` : ''}</td>
           <td><span class="pos">${p.pos}</span></td>
           <td class="num">${p.age}</td>
           <td class="num"><span class="ovr ${ovrCls(ov(p))}">${ov(p)}</span>${formTag(p)}</td>
@@ -659,7 +874,7 @@
           <h3>你送出</h3>
           <div class="row" style="justify-content:space-between"><b>${esc(zn(o.target.name))}</b>
             <span class="mono small">${ov(o.target)} · ${fmtM(o.target.salary)}</span></div>
-          ${mine ? `<div class="tiny muted" style="margin-top:4px">${mine.pos} · ${mine.age}岁 · 潜力 ${mine.pot}</div>` : ''}
+          ${mine ? `<div class="tiny muted" style="margin-top:4px">${mine.pos} · ${mine.age}岁 · 潜力 ${pt(mine)}</div>` : ''}
         </div>
         <div class="card" style="background:#0e1522">
           <h3>你得到</h3>
@@ -756,17 +971,25 @@
 
   // ---------------- free agency ----------------
   function viewFA() {
-    const fas = O.listFreeAgents(state).filter((p) => !faFilter || p.name.toLowerCase().includes(faFilter) || p.pos === faFilter);
+    const fas = O.listFreeAgents(state).filter((p) => !faFilter || p.name.toLowerCase().includes(faFilter) || zn(p).includes(faFilter) || p.pos === faFilter.toUpperCase());
     const t = my();
     const pay = payrollOf(t.abbr, state.players, state);
+    const activeNegos = (state.nego || []).filter((n) => n.team === t.abbr);
     return `<div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px">
         <h3 style="margin:0">自由球员市场 · ${fas.length} 人</h3>
         <div class="row">
           <span class="mono small muted">空间 ${fmtM(CAP.cap - pay)}</span>
           <input class="sel" placeholder="搜索 / 位置" value="${esc(faFilter)}" data-act="faFilter" style="width:150px">
         </div>
       </div>
+      ${activeNegos.length ? `<div class="row" style="justify-content:space-between;padding:9px 12px;margin-bottom:10px;border-radius:10px;background:#2fb5ff14;border:1px solid #2fb5ff3a;flex-wrap:wrap;gap:8px">
+        <span class="small">你有 <b>${activeNegos.length}</b> 份自由球员报价正在谈判中（3 天内未超价即成交）</span>
+        <div class="row" style="gap:6px">
+          <button class="btn sm" data-act="advance">推进 1 天</button>
+          <button class="btn sm primary" data-act="fast3">推进 3 天结算谈判</button>
+        </div>
+      </div>` : ''}
       <table><thead><tr><th>球员</th><th>位置</th><th class="num">年龄</th><th class="num">能力</th><th class="num">潜力</th><th class="num">要价</th><th></th></tr></thead><tbody>
       ${fas.slice(0, 80).map((p) => `<tr>
         <td class="click" data-act="player" data-id="${p.id}"><b>${esc(zn(p))}</b></td>
@@ -934,10 +1157,10 @@
   // ---------------- draft ----------------
   function ensureDraft() {
     if (draft) return;
-    if (!state.draftClass) state.draftClass = O.makeDraftClass(state.season);
+    if (!state.draftClass) state.draftClass = O.makeDraftClass(state.season, state);
     draft = {
       order: O.draftOrder(state),
-      pool: state.draftClass.slice().sort((a, b) => b.pot - a.pot),
+      pool: state.draftClass.slice().sort((a, b) => (b.ovr * 0.45 + b.pot * 0.55) - (a.ovr * 0.45 + a.pot * 0.55)),
       slot: 1,
       log: [],
       done: false,
@@ -946,7 +1169,7 @@
 
   function slotInfo(slot) {
     const ds = O.draftSlot(state, draft.order, slot);
-    return { owner: ds.owner, orig: ds.effectiveOrig, round: ds.round, protectedStay: ds.protectedStay, swapped: ds.swapped };
+    return { owner: ds.owner, orig: ds.orig, round: ds.round, protectedStay: ds.protectedStay, swapped: ds.swapped };
   }
 
   function assign(prospect, slot, round, owner) {
@@ -955,8 +1178,15 @@
     const base = round === 1 ? 13500000 * Math.pow(0.94, slot - 1) : 2400000 * Math.pow(0.96, slot - 31);
     prospect.salary = Math.round(base / 1000) * 1000;
     prospect.opt = round === 1 ? 2 : 0;
+    prospect.rookie = true;
+    prospect.draftSlot = slot;
+    prospect.draftYear = state.season;
+    if (O.revealDrafted) O.revealDrafted(prospect);
     state.players.push(prospect);
     draft.pool = draft.pool.filter((p) => p !== prospect);
+    draft.posTaken = draft.posTaken || {};
+    const tk = draft.posTaken[owner] || (draft.posTaken[owner] = {});
+    tk[prospect.pos] = (tk[prospect.pos] || 0) + 1;
     const rep = Scout.report(state, prospect);
     draft.log.push({ slot, owner, name: prospect.name, pos: prospect.pos, ovr: prospect.ovr, pot: prospect.pot, ceiling: rep.ceiling ? rep.ceiling.name : null, protectedStay: slotInfo(draft.slot).protectedStay });
     draft.slot++;
@@ -965,11 +1195,14 @@
   function draftAuto() {
     ensureDraft();
     if (draft.done) return;
+    draft.posTaken = draft.posTaken || {};
     let guard = 0;
     while (draft.slot <= 60 && guard++ < 80) {
       const { owner, round } = slotInfo(draft.slot);
       if (owner === state.userTeam) return;     // wait for user
-      const best = draft.pool.slice(0, 5).sort((a, b) => (b.pot + RNG.range(-5, 5)) - (a.pot + RNG.range(-5, 5)))[0];
+      const best = O.pickDraftProspect
+        ? O.pickDraftProspect(state, owner, draft.pool, draft.posTaken)
+        : draft.pool[0];
       if (!best) break;
       assign(best, draft.slot, round, owner);
     }
@@ -979,9 +1212,9 @@
   function finishDraft() {
     draft.done = true;
     state.off.step = 'fa';
-    state.date = `${state.season - 1}-07-01`;
+    state.date = `${state.season}-07-01`;
     O.aiFreeAgency(state, 2);
-    O.pushInbox(state, { type: 'draft', title: '选秀大会结束', body: '自由市场开启。' });
+    O.pushInbox(state, { type: 'draft', title: '选秀大会结束', body: '自由市场开启。报价后可点击顶栏「推进一天」或「推进 3 天」结算谈判。' });
     save();
   }
 
@@ -1031,8 +1264,8 @@
       <td><b>${esc(zn(p))}</b> <span class="pill ${rep.grade.startsWith('S') || rep.grade.startsWith('A') ? 'g' : ''}">${rep.grade}</span>${worked ? ' <span class="pill b">已试训</span>' : ''}</td>
       <td><span class="pos">${p.pos}</span></td>
       <td class="num">${p.age}</td>
-      <td class="num mono">${rg.ovr[0]}-${rg.ovr[1]}</td>
-      <td class="num mono" style="color:var(--accent2)">${rg.pot[0]}-${rg.pot[1]}</td>
+      <td class="num mono">${toK(rg.ovr[0])}-${toK(rg.ovr[1])}</td>
+      <td class="num mono" style="color:var(--accent2)">${toK(rg.pot[0])}-${toK(rg.pot[1])}</td>
       <td class="tiny">${comp(rep.ceiling)}<br><span class="muted">${comp(rep.floor)}</span></td>
       <td class="tiny muted">${esc(p.college)}</td>
     </tr>`;
@@ -1060,11 +1293,12 @@
       </div>
       <div style="margin-top:12px">
         ${line('定位', rep.archLabel)}
-        ${line('能力区间', `<span class="mono">${rg.ovr[0]} - ${rg.ovr[1]}</span>`)}
-        ${line('潜力区间', `<span class="mono" style="color:var(--accent2)">${rg.pot[0]} - ${rg.pot[1]}</span>`)}
+        ${line('能力区间', `<span class="mono">${toK(rg.ovr[0])} - ${toK(rg.ovr[1])}</span>`)}
+        ${line('潜力区间', `<span class="mono" style="color:var(--accent2)">${toK(rg.pot[0])} - ${toK(rg.pot[1])}</span>`)}
         ${line('上限模板', rep.ceiling ? `${esc(zn(rep.ceiling.name))} <span class="muted">(${ov(rep.ceiling.ovr)})</span>` : '—')}
         ${line('下限模板', rep.floor ? `${esc(zn(rep.floor.name))} <span class="muted">(${ov(rep.floor.ovr)})</span>` : '—')}
         ${line('球探把握', `${rep.sq}%${worked ? '（试训已收紧）' : ''}`)}
+        ${line('性格印象', window.Condition && window.Condition.traitOf ? (() => { const tr = window.Condition.traitOf(p); return `<span class="pill ${tr.pill}">${tr.icon} ${tr.name}</span>`; })() : '—')}
         ${line('伤病隐患', inj)}
       </div>
       <div class="tiny muted" style="margin-top:14px">联合试训数据</div>
@@ -1092,17 +1326,19 @@
 
   function viewDraft() {
     ensureDraft();
+    const dm = state.draftMeta && state.draftMeta.season === state.season ? state.draftMeta : null;
+    const tierBadge = dm ? `<span class="pill ${dm.pill || 'b'}">${dm.label}</span>` : '';
     if (!state.off || state.off.step !== 'draft') {
-      const last = state.history[0];
       const soon = state.phase !== 'offseason';
       const pro = (state.phase === 'offseason' ? [] : (state.draftClass || [])).slice()
-        .sort((a, b) => (b.ovr + b.pot) - (a.ovr + a.pot)).slice(0, 20);
-      return `<div class="card"><h3>选秀</h3><div class="empty">${soon ? `本届选秀将在赛季结束后举行（${state.season} 年 6 月）。` : '本届选秀已结束。'}${state.phase === 'offseason' ? '<div class="row" style="justify-content:center;margin-top:16px"><button class="btn primary" data-act="view" data-view="fa">前往自由市场 →</button></div>' : ''}</div></div>
-        ${pro.length ? `<div class="card" style="margin-top:14px"><h3>本届苗子前瞻</h3>
-          <div class="tiny muted" style="margin-bottom:8px">球探初评，会有浮动 · 共 ${state.draftClass.length} 人参选 · 点击任意球员看球探报告</div>
-          <table><thead><tr><th>预测</th><th>球员</th><th>位置</th><th class="num">年龄</th><th class="num">能力</th><th class="num">潜力</th><th>上限 / 下限模板</th><th>学校</th></tr></thead><tbody>
+        .sort((a, b) => (b.ovr * 0.45 + b.pot * 0.55) - (a.ovr * 0.45 + a.pot * 0.55));
+      return `<div class="card"><div class="row" style="justify-content:space-between;align-items:center"><h3 style="margin:0">${state.season} 届选秀</h3>${tierBadge}</div>
+        <div class="empty">${soon ? `本届选秀将在赛季结束后举行（${state.season} 年 6 月）。` : '本届选秀已结束。'}${dm ? `<div class="tiny muted" style="margin-top:6px">${esc(dm.desc)}</div>` : ''}${state.phase === 'offseason' ? '<div class="row" style="justify-content:center;margin-top:16px"><button class="btn primary" data-act="view" data-view="fa">前往自由市场 →</button></div>' : ''}</div></div>
+        ${pro.length ? `<div class="card" style="margin-top:14px"><div class="row" style="justify-content:space-between;align-items:center"><h3 style="margin:0">本届苗子前瞻（含次轮候选）</h3>${tierBadge}</div>
+          <div class="tiny muted" style="margin:6px 0 8px">球探初评，会有水货与次轮遗珠 · 共 ${state.draftClass.length} 人参选 · 点击任意球员看球探报告或安排试训（剩余 ${Scout.workoutsLeft(state)} 名额）</div>
+          <div class="scroll" style="max-height:460px"><table><thead><tr><th>预测</th><th>球员</th><th>位置</th><th class="num">年龄</th><th class="num">能力</th><th class="num">潜力</th><th>上限 / 下限模板</th><th>学校</th></tr></thead><tbody>
           ${pro.map((p, i) => prospectRow(p, i + 1)).join('')}
-          </tbody></table></div>` : ''}
+          </tbody></table></div></div>` : ''}
         ${picksCard()}`;
     }
     const onClock = draft.slot <= 60 && slotInfo(draft.slot).owner === state.userTeam && !draft.done;
@@ -1110,7 +1346,7 @@
     return `<div class="splitcol">
       <div class="card">
         <div class="row" style="justify-content:space-between">
-          <h3 style="margin:0">${state.season} 选秀大会</h3>
+          <div class="row" style="gap:8px"><h3 style="margin:0">${state.season} 选秀大会</h3>${tierBadge}</div>
           <span class="pill ${onClock ? 'g' : ''}">${draft.slot > 60 ? '已结束' : `第 ${draft.slot} 顺位 · ${state.teams[owner]?.abbr || owner}`}</span>
         </div>
         <div class="scroll" style="margin-top:10px;max-height:520px">
@@ -1317,31 +1553,42 @@
     if (!lastGame) return `<div class="card"><div class="empty">还没有比赛。点「推进一天」开始赛季。</div></div>`;
     const { game, result } = lastGame;
     const home = result.home, away = result.away;
-    const mine = home.team === state.userTeam ? home : away;
-    const other = home.team === state.userTeam ? away : home;
+    const renderRows = (side) => (side.rows || []).filter((r) => r.min > 0).sort((a, b) => b.pts - a.pts || b.min - a.min).map((r) => `<tr>
+      <td>${esc(zn(r.name))} <span class="pos">${r.pos}</span></td>
+      <td class="num"><b>${r.pts}</b></td><td class="num">${r.reb}</td><td class="num">${r.ast}</td>
+      <td class="num tiny">${r.fgm}-${r.fga}</td><td class="num tiny">${r.tpm}-${r.tpa}</td><td class="num tiny">${r.ftm}-${r.fta}</td>
+      <td class="num tiny" style="color:${r.pm > 0 ? 'var(--win)' : r.pm < 0 ? 'var(--loss)' : 'var(--muted)'}">${r.pm > 0 ? '+' + r.pm : r.pm}</td></tr>`).join('');
     const box = (side) => `
       <table><thead><tr><th>${zts(side.team)}</th><th class="num">分</th><th class="num">板</th><th class="num">助</th><th class="num">投</th><th class="num">三分</th><th class="num">罚</th><th class="num">+/-</th></tr></thead>
-      <tbody id="gbBox-${side.team}"></tbody></table>`;
+      <tbody id="gbBox-${side.team}">${renderRows(side)}</tbody></table>`;
     return `
     <div class="hud">
       <div class="row" style="gap:12px"><img src="assets/logos/${away.team}.png" style="width:30px"><b>${zt(away.team)}</b></div>
-      <div class="sc" id="gbScore">0 : 0</div>
+      <div style="text-align:center">
+        <div class="sc" id="gbScore">${away.score} : ${home.score}</div>
+        <div class="tiny muted">${result.ot ? `加时 ${result.ot} 完场` : '终场比分'}</div>
+      </div>
       <div class="row" style="gap:12px"><b>${zt(home.team)}</b><img src="assets/logos/${home.team}.png" style="width:30px"></div>
     </div>
     <div class="gamewrap">
       <div>
         <div class="court">
-          <div class="playhdr">
-            <span class="dotp" style="background:${state.teams[away.team]?.color}"></span><span class="small">${zts(away.team)}</span>
-            <span class="dotp" style="background:${state.teams[home.team]?.color};margin-left:8px"></span><span class="small">${zts(home.team)}</span>
+          ${(() => {
+            const pal = Court.resolveMatchColors(state.teams[home.team], state.teams[away.team]);
+            return `<div class="playhdr">
+            <span class="dotp" style="background:${pal.away.fill};border:1px solid ${pal.away.stroke}"></span><span class="small">${zts(away.team)}</span>
+            <span class="dotp" style="background:${pal.home.fill};border:1px solid ${pal.home.stroke};margin-left:8px"></span><span class="small">${zts(home.team)}</span>`;
+          })()}
             <span class="spacer" style="flex:1"></span>
-            <span class="mono small" id="replayclock">关键时刻回放</span>
+            <span class="clockbadge" id="replayclock">关键时刻回放</span>
           </div>
           <div id="courtbox"></div>
-          <div class="row" style="margin-top:10px;gap:8px">
+          <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
             <button class="btn sm primary" data-act="replayPlay">▶ 播放关键时刻</button>
             <button class="btn sm" data-act="replayStep">下一回合</button>
-            <select class="sel" id="replaySpeed" style="padding:4px 8px"><option value="1400">1x</option><option value="700">2x</option><option value="300">4x</option></select>
+            <select class="sel" id="replaySpeed" style="padding:4px 8px"><option value="1800">1x</option><option value="950">2x</option><option value="450">4x</option></select>
+            <button class="btn sm ${shotChartOn ? '' : 'ghost'}" data-act="toggleShots">📍 投篮点</button>
+            <button class="btn sm ${Court.isSoundOn() ? '' : 'ghost'}" data-act="toggleSound">${Court.isSoundOn() ? '🔊 音效' : '🔇 静音'}</button>
           </div>
         </div>
         <div class="card" style="margin-top:14px"><h3>技术统计 · ${zt(away.team)}</h3>${box(away)}</div>
@@ -1405,6 +1652,7 @@
 
   function initReplay() {
     if (!lastGame) return;
+    if (replay.timer) clearInterval(replay.timer);
     const { result } = lastGame;
     const ev = (result.events || []).slice();
     replay = { idx: 0, playing: false, timer: null, events: ev, home: result.home, away: result.away,
@@ -1412,9 +1660,10 @@
     // use the same moving-dot court as the live view
     if (window.Court && $('#courtbox')) {
       Court.init($('#courtbox'), {
-        home: { color: state.teams[result.home.team].color },
-        away: { color: state.teams[result.away.team].color },
+        home: { color: state.teams[result.home.team].color, alt: state.teams[result.home.team].alt, abbr: result.home.team },
+        away: { color: state.teams[result.away.team].color, alt: state.teams[result.away.team].alt, abbr: result.away.team },
       });
+      Court.setShotChart(shotChartOn);
       const fiveOf = (side) => side.rows.filter((r) => r.min > 0).sort((a, b) => b.min - a.min).slice(0, 5).map((r) => r.id);
       replay.five = { home: fiveOf(result.home), away: fiveOf(result.away) };
       Court.setLineups(replay.five, playersMap(), 'home');
@@ -1475,54 +1724,104 @@
     }
   }
 
+  function fmtClock(q, clk) {
+    const qLbl = q > 4 ? `OT${q - 4}` : `Q${Math.max(1, q)}`;
+    const c = Math.max(0, Math.round(clk || 0));
+    return `${qLbl} ${String(Math.floor(c / 60)).padStart(2, '0')}:${String(c % 60).padStart(2, '0')}`;
+  }
+
+  function formatEventLine(ev) {
+    const p = byId(ev.pid);
+    const nm = p ? zn(p.name) : '';
+    const clk = fmtClock(ev.q, ev.clock);
+    if (ev.action === 'turnover') {
+      const steal = ev.steal ? byId(ev.steal) : null;
+      const kindLbl = ev.kind === 'offfoul' ? '进攻犯规' : ev.kind === 'travel' ? '走步违例' : '失误';
+      return `${clk} · ${zts(ev.team)} · ${nm} ${kindLbl}${steal ? `（被 ${zn(steal.name)} 抢断）` : ''}`;
+    }
+    if (ev.action === 'foul') {
+      const fta = ev.fta || (ev.shot === 'three' ? 3 : 2);
+      const ftm = ev.ftm != null ? ev.ftm : (ev.pts || 0);
+      return `${clk} · ${zts(ev.team)} · ${nm} 造犯规，罚球 ${ftm}/${fta}${ftm ? ` (+${ftm})` : ''}`;
+    }
+    if (ev.blocked && !ev.made) {
+      const blk = ev.blocker ? byId(ev.blocker) : null;
+      return `${clk} · ${zts(ev.team)} · ${nm} 出手被${blk ? ` ${zn(blk.name)} ` : ''}大帽扇飞`;
+    }
+    const shotLbl = ev.shot === 'three' ? '三分' : ev.shot === 'rim' ? '篮下' : '中投';
+    if (ev.action === 'make') {
+      const ast = ev.ast ? byId(ev.ast) : null;
+      const extra = ev.andOne ? (ev.bonusFt ? ' 2+1打成!' : ' 造犯规(加罚不中)') : '';
+      return `${clk} · ${zts(ev.team)} · ${nm} ${shotLbl}命中 +${ev.pts}${extra}${ast ? `（${zn(ast.name)} 助攻）` : ''}`;
+    }
+    if (ev.action === 'secondChance') {
+      const oreb = ev.oreb ? byId(ev.oreb) : null;
+      return `${clk} · ${zts(ev.team)} · ${oreb ? `${zn(oreb.name)} 前场板，` : ''}${nm} 二次进攻命中 +${ev.pts}`;
+    }
+    if (ev.action === 'secondChanceMiss') {
+      return `${clk} · ${zts(ev.team)} · ${nm} 二次进攻不中`;
+    }
+    const reb = ev.reb ? byId(ev.reb) : null;
+    return `${clk} · ${zts(ev.team)} · ${nm} ${shotLbl}不中${reb ? `（${zn(reb.name)} 篮板）` : ''}`;
+  }
+
   function renderReplayPbp() {
     const pbp = $('#pbp');
     if (!pbp) return;
-    pbp.innerHTML = replay.events.slice(Math.max(0, replay.idx - 14), replay.idx + 1).map((e) => {
-      const p = byId(e.pid);
-      const label = { foul: '造犯规', turnover: '失误', miss: '不中', secondChance: '二次进攻命中', secondChanceMiss: '二次不中', oreb: '前场板', putback: '补篮', make: '命中' }[e.action] || (e.made ? '命中' : '不中');
-      return `<div class="${e.made ? 'sc' : ''}">Q${e.q} ${String(Math.floor(e.clock / 60)).padStart(2, '0')}:${String(e.clock % 60).padStart(2, '0')} · ${zts(e.team)} · ${p ? esc(zn(p)) : ''} ${label} ${e.pts ? '+' + e.pts : ''}</div>`;
-    }).join('');
+    pbp.innerHTML = replay.events.slice(Math.max(0, replay.idx - 16), replay.idx + 1).map((e) =>
+      `<div class="${e.made ? 'sc' : ''}">${esc(formatEventLine(e))}</div>`).join('');
     pbp.scrollTop = pbp.scrollHeight;
   }
 
-  function replayStep() {
+  async function replayStep() {
     if (!replay.events.length) return;
     if (replay.idx >= replay.events.length) { replay.playing = false; return; }
     const ev = replay.events[replay.idx];
-    bumpReplayBox(ev);
-    renderReplayBox();
-    if (replay.shown && ev.pts) {
-      replay.shown[ev.team] = (replay.shown[ev.team] || 0) + ev.pts;
-      const el = $('#gbScore');
-      if (el) el.textContent = `${replay.shown[replay.away.team] || 0} : ${replay.shown[replay.home.team] || 0}`;
-    }
+    const curIdx = replay.idx;
+    replay.idx++;
+    const rc = $('#replayclock');
+    if (rc) rc.textContent = fmtClock(ev.q, ev.clock);
     if (window.Court && replay.five) {
-      if (replay.idx === 0 || ev.team !== replay.lastTeam) { Court.halfCourt(ev.team === replay.home.team ? 'home' : 'away'); replay.lastTeam = ev.team; }
-      Court.showEvent(ev, playersMap(), ev.team === replay.home.team ? 'home' : 'away');
+      const sp = Number($('#replaySpeed')?.value || 1800);
+      Court.setSpeed(sp <= 500 ? 4 : sp <= 1000 ? 2 : 1);
+      await Court.showEvent(ev, playersMap(), ev.team === replay.home.team ? 'home' : 'away', {
+        onClock(gClk) { if (rc) rc.textContent = fmtClock(ev.q, gClk); },
+        onResolve() { replay.idx = Math.max(replay.idx, curIdx + 1); renderReplayPbp(); },
+      });
       renderReplayPbp();
     } else {
       drawCourt(ev);
     }
-    replay.idx++;
   }
 
-  function toggleReplay() {
-    if (replay.playing) { replay.playing = false; clearInterval(replay.timer); $('#replayclock') && ($('#replayclock').textContent = '已暂停'); return; }
-    if (replay.idx >= replay.events.length) { replay.idx = 0; }
+  async function toggleReplay() {
+    if (replay.playing) {
+      replay.playing = false;
+      if (window.Court) Court.setPaused(true);
+      $('#replayclock') && ($('#replayclock').textContent = '已暂停');
+      return;
+    }
+    if (replay.idx >= replay.events.length) {
+      replay.idx = 0;
+      if (window.Court) { Court.clearShots(); Court.setLineups(replay.five, playersMap(), 'home', true); }
+    }
     replay.playing = true;
-    const speed = Number($('#replaySpeed')?.value || 1400);
-    $('#replayclock') && ($('#replayclock').textContent = '回放中…');
-    replay.timer = setInterval(() => {
-      replayStep();
-      if (replay.idx >= replay.events.length) { clearInterval(replay.timer); replay.playing = false; $('#replayclock') && ($('#replayclock').textContent = '回放结束'); }
-    }, speed);
+    if (window.Court) Court.setPaused(false);
+    while (replay.playing && replay.idx < replay.events.length) {
+      await replayStep();
+    }
+    if (replay.idx >= replay.events.length) {
+      replay.playing = false;
+      $('#replayclock') && ($('#replayclock').textContent = '回放结束');
+    }
   }
 
   // ---------------- live coach mode ----------------
   const playersMap = () => {
     const m = {};
-    state.players.forEach((p) => { m[p.id] = { id: p.id, pos: p.pos, num: p.jersey || '' }; });
+    state.players.forEach((p) => {
+      m[p.id] = { id: p.id, pos: p.pos, num: p.jersey || '', name: zn(p), three: p.three || 50, spd: p.spd || 65 };
+    });
     return m;
   };
 
@@ -1543,7 +1842,32 @@
     if (!session) return;
     session.setAutoSub(state.userTeam, false);      // watching = you coach the subs
     Court.setSpeed(Number(localStorage.getItem('nbagm.speed') || 1));
-    live = { game: g, session, q: 0, evSeen: 0, break: false, playing: false, lines: [], fiveKey: '', queued: null };
+    live = { game: g, session, q: 0, evSeen: 0, break: false, playing: false, lines: [], fiveKey: '', queued: null, clock: 720 };
+    view = 'live';
+    render();
+    initLiveCourt();
+    liveLoop();
+  }
+
+  function startLivePlayoff() {
+    if (!state.playoffs || state.playoffs.stage === 'done') return;
+    const findMySeries = () => state.playoffs && state.playoffs.series.find((x) => (x.a === state.userTeam || x.b === state.userTeam) && !x.done);
+    let s = findMySeries();
+    if (!s) return;
+    let guard = 0;
+    while (s && s.next && state.date < s.next && guard++ < 15 && state.phase === 'playoffs') {
+      stepDay();
+      s = findMySeries();
+    }
+    if (!s || s.done) { save(); render(); return; }
+    const m = L.nextSeriesMatchup(s);
+    if (!m) return;
+    const session = Sim.createSession(state, m.home, m.away, { events: true, autoSub: true });
+    if (!session) return;
+    session.setAutoSub(state.userTeam, false);
+    Court.setSpeed(Number(localStorage.getItem('nbagm.speed') || 1));
+    const g = { home: m.home, away: m.away, hs: 0, as: 0, date: state.date, playoff: true };
+    live = { game: g, playoffSeries: s, session, q: 0, evSeen: 0, break: false, playing: false, lines: [], fiveKey: '', queued: null, clock: 720 };
     view = 'live';
     render();
     initLiveCourt();
@@ -1556,13 +1880,15 @@
     if (!box) return;
     const s = live.session;
     Court.init(box, {
-      home: { color: state.teams[s.homeAbbr].color, abbr: s.homeAbbr },
-      away: { color: state.teams[s.awayAbbr].color, abbr: s.awayAbbr },
+      home: { color: state.teams[s.homeAbbr].color, alt: state.teams[s.homeAbbr].alt, abbr: s.homeAbbr },
+      away: { color: state.teams[s.awayAbbr].color, alt: state.teams[s.awayAbbr].alt, abbr: s.awayAbbr },
       k2: Object.fromEntries(state.players.map((p) => [p.id, p.three || 0])),
     });
+    Court.setShotChart(shotChartOn);
+    Court.setSpeed(Number(localStorage.getItem('nbagm.speed') || 1));
     const five = fiveOf();
     live.fiveKey = JSON.stringify(five);
-    Court.setLineups(five, playersMap(), 'home');
+    Court.setLineups(five, playersMap(), 'home', true);
   }
 
   function liveScoreLine(delta) {
@@ -1575,10 +1901,7 @@
   }
 
   function pushPbp(ev) {
-    const p = byId(ev.pid);
-    const label = { foul: '造犯规', turnover: '失误', miss: '不中', secondChance: '二次进攻命中', secondChanceMiss: '二次进攻不中', oreb: '前场篮板', putback: '补篮命中', make: '命中' }[ev.action] || (ev.made ? '命中' : '不中');
-    const steal = ev.steal ? byId(ev.steal) : null;
-    const text = `Q${ev.q} ${String(Math.floor(ev.clock / 60)).padStart(2, '0')}:${String(ev.clock % 60).padStart(2, '0')} · ${zts(ev.team)} · ${p ? zn(p.name) : ''} ${label}${ev.pts ? ' +' + ev.pts : ''}${steal ? `（被 ${zn(steal.name)} 断球）` : ''}`;
+    const text = formatEventLine(ev);
     live.lines.push({ text, made: !!ev.made });
     const pbp = document.getElementById('pbp');
     if (pbp) {
@@ -1592,11 +1915,17 @@
 
   // one possession at a time, so a queued sub can land on the next dead ball
   async function liveLoop() {
-    if (!live || live.playing) return;
+    if (!live) return;
+    if (live.playing) {
+      if (Court.isPaused()) { Court.setPaused(false); updatePauseBtn(); }
+      return;
+    }
     live.playing = true;
     live.break = false;
+    Court.setPaused(false);
     const btn = document.querySelector('[data-act="livePlay"]');
-    if (btn) { btn.textContent = '播放中…'; btn.disabled = true; }
+    if (btn) { btn.textContent = '进行中…'; btn.disabled = true; }
+    updatePauseBtn();
     const s = live.session;
     const pm = playersMap();
     if (!document.querySelector('#ct-players g')) initLiveCourt();
@@ -1606,12 +1935,15 @@
       if (!step) break;
       if (step === 'start') {
         live.q = s.quarter;
+        live.clock = s.clock;
         live.fiveKey = JSON.stringify(fiveOf());
-        Court.setLineups(fiveOf(), pm, 'home');
+        Court.setLineups(fiveOf(), pm, 'home', true);
         continue;
       }
       if (step === 'quarter') {
+        Court.playSfx('buzzer');
         live.q = s.quarter;
+        live.clock = s.clock;
         live.break = true;
         break;
       }
@@ -1621,40 +1953,72 @@
         live.panelReady = true;
         repaintSubs();
       }
-      if (key !== live.fiveKey) {           // a queued substitution just went on
+      if (key !== live.fiveKey) {           // seamless sideline substitution (no teleport for staying players)
         live.fiveKey = key;
-        Court.setLineups(five, pm, 'home');
-        repaintSubs();
+        Court.setLineups(five, pm, null, false);
         live.queued = null;
         live.draft = (five[state.userTeam === s.homeAbbr ? 'home' : 'away'] || []).slice();
         live.sel = null;
         live.dirty = false;
         repaintSubs();
-        await new Promise((r) => setTimeout(r, 260));
       }
+      Court.setHot(s.hot);
       const evs = s.events.slice(live.evSeen);
       live.evSeen = s.events.length;
-      if (evs.length) Court.halfCourt(evs[0].team === s.homeAbbr ? 'home' : 'away');
       for (const ev of evs) {
-        await Court.showEvent(ev, pm, ev.team === s.homeAbbr ? 'home' : 'away');
-        liveScoreLine({ team: ev.team, pts: ev.pts || 0 });
-        pushPbp(ev);
-        renderLiveBox();
+        if (!live || live.break) break;
+        live.clock = ev.clock;
+        let resolved = false;
+        const commitEv = () => {
+          if (resolved || !live) return;
+          resolved = true;
+          liveScoreLine({ team: ev.team, pts: ev.pts || 0 });
+          pushPbp(ev);
+          renderLiveBox();
+          repaintSubs();
+        };
+        await Court.showEvent(ev, pm, ev.team === s.homeAbbr ? 'home' : 'away', {
+          onClock(gClk, sClk) {
+            const clkEl = document.getElementById('liveClock');
+            if (clkEl) clkEl.textContent = fmtClock(ev.q, gClk);
+            const scEl = document.getElementById('liveShotClock');
+            if (scEl) scEl.textContent = `进攻 ${sClk}s`;
+          },
+          onResolve: commitEv,
+        });
+        if (!live) return;
+        commitEv();
       }
     }
 
     if (!live) return;
     live.playing = false;
-    if (s.finished) return liveEnd();
+    if (s.finished) { Court.playSfx('buzzer'); return liveEnd(); }
     live.break = true;
     render();
   }
 
+  function updatePauseBtn() {
+    const b = document.querySelector('[data-act="livePause"]');
+    if (!b) return;
+    const p = Court.isPaused();
+    b.textContent = p ? '▶ 继续' : '⏸ 暂停';
+    b.classList.toggle('primary', p);
+    b.classList.toggle('ghost', !p);
+  }
+
   function liveEnd() {
     if (!live) return;
+    Court.stop();
     const s = live.session;
     const res = s.result();
-    L.applyResult(state, live.game, res);
+    if (live.playoffSeries) {
+      L.applySeriesResult(state, live.playoffSeries, res);
+      live.game.hs = res.home.score;
+      live.game.as = res.away.score;
+    } else {
+      L.applyResult(state, live.game, res);
+    }
     lastGame = { game: live.game, result: res };
     persistGame(live.game, res);
     logGame(live.game, res);
@@ -1673,7 +2037,7 @@
     const mins = s.minutes;
     const rows = Object.values(s.box).map((r) => ({ ...r, min: mins[r.id] || 0 }))
       .filter((r) => r.min > 0).sort((a, b) => b.min - a.min);
-    body.innerHTML = rows.map((r) => `<tr><td>${esc(zn(r.name))} <span class="pos">${r.pos}</span></td>
+    body.innerHTML = rows.map((r) => `<tr><td>${esc(zn(r.name))} <span class="pos">${r.pos}</span>${r.pf >= 4 ? ` <span class="pill ${r.pf >= 5 ? 'r' : 'o'}">${r.pf}犯</span>` : ''}</td>
       <td class="num"><b>${r.pts}</b></td><td class="num">${r.reb}</td><td class="num">${r.ast}</td>
       <td class="num tiny">${r.fgm}-${r.fga}</td><td class="num tiny">${r.tpm}-${r.tpa}</td>
       <td class="num tiny">${Math.round(r.min)}</td></tr>`).join('');
@@ -1699,12 +2063,17 @@
     const border = sel ? 'var(--accent)' : onCourt ? 'rgba(255,107,53,.55)' : 'var(--line)';
     const fat = Math.round(p.fatigue || 0);
     const fatDot = fat >= 70 ? 'var(--loss)' : fat >= 40 ? 'var(--accent)' : 'var(--win)';
-    return `<button class="pcard" data-act="subPick" data-id="${p.id}" data-on="${onCourt ? 1 : 0}" title="${esc(zn(p))} · ${p.pos} · 能力 ${ov(p)} · 疲劳 ${fat}"
+    const row = live && live.session && live.session.box && live.session.box[p.id];
+    const pf = row ? row.pf || 0 : 0;
+    const pts = row ? row.pts || 0 : 0;
+    return `<button class="pcard" data-act="subPick" data-id="${p.id}" data-on="${onCourt ? 1 : 0}" title="${esc(zn(p))} · ${p.pos} · 能力 ${ov(p)} · 疲劳 ${fat} · 本场 ${pts}分 ${pf}犯"
       style="display:flex;align-items:center;gap:5px;padding:5px 8px;border-radius:8px;border:1px solid ${border};background:${bg};color:var(--fg);cursor:pointer;white-space:nowrap">
       <span style="width:6px;height:6px;border-radius:50%;background:${fatDot};flex:none"></span>
       <span style="font-size:11.5px;font-weight:600">${esc(zn(p))}</span>
       <span class="tiny muted">${p.pos}</span>
       <b class="mono" style="font-size:11.5px">${ov(p)}</b>
+      ${pts ? `<span class="tiny mono" style="color:var(--accent2)">${pts}分</span>` : ''}
+      ${pf >= 4 ? `<span class="tiny mono" style="color:${pf >= 5 ? 'var(--loss)' : 'var(--gold)'}">${pf}犯</span>` : ''}
     </button>`;
   }
 
@@ -1782,21 +2151,29 @@
         <div>
           ${liveSubsPanel()}
           <div class="court">
-            <div class="playhdr">
-              <span class="dotp" style="background:${state.teams[s.awayAbbr].color}"></span><span class="small">${zts(s.awayAbbr)}</span>
-              <span class="dotp" style="background:${state.teams[s.homeAbbr].color};margin-left:8px"></span><span class="small">${zts(s.homeAbbr)}</span>
+            ${(() => {
+              const pal = Court.resolveMatchColors(state.teams[s.homeAbbr], state.teams[s.awayAbbr]);
+              return `<div class="playhdr" style="flex-wrap:wrap">
+              <span class="dotp" style="background:${pal.away.fill};border:1px solid ${pal.away.stroke}"></span><span class="small">${zts(s.awayAbbr)}</span>
+              <span class="dotp" style="background:${pal.home.fill};border:1px solid ${pal.home.stroke};margin-left:8px"></span><span class="small">${zts(s.homeAbbr)}</span>`;
+            })()}
               <span style="flex:1"></span>
-              <span class="mono small">${live.playing ? '进行中' : live.break ? '节间休息' : `第 ${Math.max(1, live.q)} 节`}</span>
-              <span class="row" style="gap:4px;margin-left:8px">
+              <span class="clockbadge" id="liveClock">${live.break ? '节间休息' : fmtClock(Math.max(1, live.q), live.clock)}</span>
+              <span class="shotbadge" id="liveShotClock">进攻 24s</span>
+              <span class="row" style="gap:4px;margin-left:4px">
                 ${[1, 2, 4].map((x) => `<button class="btn sm ${Number(localStorage.getItem('nbagm.speed') || 1) === x ? '' : 'ghost'}" style="padding:1px 7px" data-act="liveSpeed" data-v="${x}">${x}x</button>`).join('')}
+                <button class="btn sm ${Court.isTacticsVisible() ? '' : 'ghost'}" style="padding:1px 7px" data-act="toggleTactics" title="显示/隐藏战术跑位线">📐</button>
+                <button class="btn sm ${shotChartOn ? '' : 'ghost'}" style="padding:1px 7px" data-act="toggleShots" title="显示/隐藏投篮点">📍</button>
+                <button class="btn sm ${Court.isSoundOn() ? '' : 'ghost'}" style="padding:1px 7px" data-act="toggleSound" title="赛场音效">${Court.isSoundOn() ? '🔊' : '🔇'}</button>
               </span>
             </div>
             <div id="courtbox"></div>
-            <div class="row" style="margin-top:10px;gap:8px">
-              ${live.break ? `<button class="btn sm primary" data-act="livePlay">继续第 ${Math.min(live.q + 1, 4)} 节</button>
-                              <button class="btn sm ghost" data-act="liveSimRest">直接模拟剩余</button>`
-                            : `<button class="btn sm primary" data-act="livePlay">${live.playing ? '播放中…' : (live.evSeen ? '继续播放' : '开始比赛')}</button>`}
-              <span class="tiny muted">${live.break ? '节间休息' : '十名球员会随球移动'}</span>
+            <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
+              ${live.break ? `<button class="btn sm primary" data-act="livePlay">${live.q >= 4 ? `继续加时 ${live.q - 3}` : `继续第 ${live.q + 1} 节`}</button>`
+                            : `<button class="btn sm ${Court.isPaused() ? 'primary' : 'ghost'}" data-act="livePause">${Court.isPaused() ? '▶ 继续' : '⏸ 暂停'}</button>
+                               <button class="btn sm" data-act="liveTimeout">叫暂停 (${s.timeoutsLeft ? s.timeoutsLeft(state.userTeam) : 7})</button>`}
+              <button class="btn sm ghost" data-act="liveSimRest">直接模拟剩余</button>
+              <span class="tiny muted">${live.break ? '节间休息：可趁现在换人' : '连续 2D 战术模拟 · 蓝线=掩护/空切 · 金线=助攻传球'}</span>
             </div>
           </div>
           <div class="card" style="margin-top:14px"><h3>技术统计</h3>
@@ -1837,10 +2214,15 @@
           <div class="muted small">${p.pos} · ${p.age} 岁 · ${Math.floor(p.h / 12)}'${p.h % 12}" · ${p.w} lbs · ${esc(p.college || '—')}</div>
           <div class="tiny muted" style="margin-top:2px">可打：${Core.POS_LIST.filter((x) => x !== p.pos).map((x) => {
             const f = Core.posFactor(p, x);
-            return `<span style="color:${f >= 0.93 ? 'var(--win)' : f >= 0.85 ? 'var(--fg)' : 'var(--loss)'}">${x}（${Math.round(Core.ovrAt(p, x))}，-${Math.round((1 - f) * 100)}%）</span>`;
+            return `<span style="color:${f >= 0.93 ? 'var(--win)' : f >= 0.85 ? 'var(--fg)' : 'var(--loss)'}">${x}（${toK(Core.ovrAt(p, x))}，-${Math.round((1 - f) * 100)}%）</span>`;
           }).join(' · ')}</div>
           <div class="small" style="margin-top:4px">${p.team ? `<img src="assets/logos/${p.team}.png" style="width:18px;vertical-align:-4px"> ${zt(p.team)}` : '<span class="pill">自由球员</span>'}
+           ${window.Condition && window.Condition.traitOf ? (() => { const tr = window.Condition.traitOf(p); return `<span class="pill ${tr.pill}" style="margin-left:4px">${tr.icon} ${tr.name}</span>`; })() : ''}
+           ${p.draftSlot ? `<span class="pill" style="margin-left:4px">${p.draftYear || ''} 第 ${p.draftSlot} 顺位</span>` : ''}
            ${p.injDays > 0 ? `<span class="pill ${Injury.isOut(p) ? 'r' : 'o'}">${Injury.label(p)}</span>` : ''}</div>
+          ${window.Condition && window.Condition.traitOf ? `<div class="tiny muted" style="margin-top:4px">${esc(window.Condition.traitOf(p).desc)}</div>` : ''}
+          ${p.frictionWith ? `<div class="tiny" style="margin-top:3px;color:var(--loss)">更衣室关系：与 ${esc(zn(p.frictionWith))} 近期存在摩擦（建议对话安抚或调整阵容）</div>` : ''}
+          ${p.mentorName ? `<div class="tiny" style="margin-top:3px;color:var(--win)">老带新：近期受到 ${esc(zn(p.mentorName))} 指导加练（成长效率提升）</div>` : ''}
           ${p.injDays > 0 && p.injury ? `<div class="tiny" style="margin-top:4px;color:${Injury.isOut(p) ? 'var(--loss)' : 'var(--accent)'}">
              ${Injury.isOut(p) ? '无法出战' : `带伤出战：能力约 ${Math.round((1 - Injury.effMul(p)) * 100)}% 折扣`}
              ${p.injury.sev === 'severe' ? ' · 复出后可能永久掉能力' : ''}</div>` : ''}
@@ -1979,7 +2361,14 @@
     const act = el.dataset.act;
 
     if (act === 'newgame') return newGame(el.dataset.team);
-    if (act === 'view') { view = el.dataset.view; render(); if (view === 'game') initReplay(); return; }
+    if (act === 'view') {
+      if (replay.timer) { clearInterval(replay.timer); replay.playing = false; }
+      if (live && el.dataset.view !== 'live') { live.break = true; live.playing = false; Court.stop(); }
+      view = el.dataset.view; render();
+      if (view === 'game') initReplay();
+      if (view === 'live' && live) initLiveCourt();
+      return;
+    }
     if (act === 'closeModal') { $('#modal').classList.add('hidden'); return; }
     if (act === 'talk') return showTalk(el.dataset.id);
     if (act === 'talkDo') {
@@ -1998,9 +2387,10 @@
     if (act === 'release') {
       const p = byId(el.dataset.id);
       if (!p) return;
-      if (!confirm(`裁掉 ${p.name}？剩余薪资不再计入空间。`)) return;
-      p.team = null; p.salary = 0; p.years = 0; p.opt = 0;
-      state.transactions.unshift({ date: state.date, type: '裁员', text: `${state.userTeam} 裁掉 ${p.name}` });
+      const deadTip = p.salary ? `剩余合同（${fmtM(p.salary)} × ${Math.max(1, p.years || 1)} 年）将作为死钱计入工资帽。若想协商降薪或摊薄，请在交易截止日后使用买断。` : '底薪/无合同球员，裁掉后不会产生死钱。';
+      if (!confirm(`确定裁掉 ${zn(p)}？${deadTip}`)) return;
+      const r = O.waivePlayer ? O.waivePlayer(state, p.id) : { ok: false };
+      if (!r.ok) return toast(r.msg || '裁员失败', 'err');
       $('#modal').classList.add('hidden');
       save(); return render();
     }
@@ -2035,8 +2425,70 @@
       return;
     }
     if (act === 'advance') return advance(1);
+    if (act === 'fast3') { hideFastMenu(); return advance(3); }
+    if (act === 'fastWeek') { hideFastMenu(); return advance(7); }
+    if (act === 'fastDeadline') { hideFastMenu(); return fastToDeadline(); }
+    if (act === 'fastRegEnd') { hideFastMenu(); return fastToRegularEnd(); }
+    if (act === 'fastNextPlayoff') { hideFastMenu(); return fastToNextPlayoff(); }
+    if (act === 'fastPlayoffRound') { hideFastMenu(); return fastPlayoffRound(); }
+    if (act === 'fastPlayoffsEnd') { hideFastMenu(); return fastPlayoffsEnd(); }
     if (act === 'quickgame') return quickGame();
     if (act === 'liveGame') return startLive();
+    if (act === 'livePlayoff') return startLivePlayoff();
+    if (act === 'toggleShots') {
+      shotChartOn = !shotChartOn;
+      if (window.Court) Court.setShotChart(shotChartOn);
+      el.classList.toggle('ghost', !shotChartOn);
+      return;
+    }
+    if (act === 'toggleTactics') {
+      if (window.Court) {
+        const next = !Court.isTacticsVisible();
+        Court.setTacticsVisible(next);
+        el.classList.toggle('ghost', !next);
+      }
+      return;
+    }
+    if (act === 'livePause') {
+      if (!live) return;
+      Court.setPaused(!Court.isPaused());
+      updatePauseBtn();
+      return;
+    }
+    if (act === 'liveTimeout') {
+      if (!live || !live.session.callTimeout) return;
+      const r = live.session.callTimeout(state.userTeam);
+      if (!r.ok) { toast(r.msg, 'err'); return; }
+      Court.playSfx('whistle');
+      Court.setPaused(true);
+      updatePauseBtn();
+      // immediately reflect any queued sub & cooled hot hands
+      const five = fiveOf();
+      live.fiveKey = JSON.stringify(five);
+      Court.setLineups(five, playersMap(), null, false);
+      Court.setHot(live.session.hot);
+      live.queued = null;
+      live.draft = (five[state.userTeam === live.session.homeAbbr ? 'home' : 'away'] || []).slice();
+      live.dirty = false;
+      repaintSubs();
+      el.textContent = `叫暂停 (${r.left})`;
+      toast(`请求暂停成功！已冷却对手手感并暂停画面，可趁机换人（剩余 ${r.left} 次）`);
+      return;
+    }
+    if (act === 'toggleSound') {
+      if (window.Court) {
+        Court.setSound(!Court.isSoundOn());
+        if (Court.isSoundOn()) Court.playSfx('pass');
+      }
+      if (!$('#modal').classList.contains('hidden')) showMenu();
+      else {
+        const on = Court.isSoundOn();
+        el.classList.toggle('ghost', !on);
+        el.textContent = el.textContent.includes('音效') || el.textContent.includes('静音')
+          ? (on ? '🔊 音效' : '🔇 静音') : (on ? '🔊' : '🔇');
+      }
+      return;
+    }
     if (act === 'liveSubs') return liveQueueSubs();
     if (act === 'subPick') return subPick(el.dataset.id);
     if (act === 'autoSub') {
@@ -2051,14 +2503,19 @@
       const v = Number(el.dataset.v) || 1;
       localStorage.setItem('nbagm.speed', String(v));
       Court.setSpeed(v);
+      document.querySelectorAll('[data-act="liveSpeed"]').forEach((b) => {
+        b.classList.toggle('ghost', Number(b.dataset.v) !== v);
+      });
       return;
     }
     if (act === 'liveSimRest') {
       if (!live) return;
+      live.break = true;
+      Court.stop();
       while (!live.session.finished) live.session.stepQuarter();
       return liveEnd();
     }
-    if (act === 'jumpGame') return jumpToNextGame();
+    if (act === 'jumpGame') { hideFastMenu(); return jumpToNextGame(); }
     if (act === 'replayPlay') return toggleReplay();
     if (act === 'replayStep') { replay.playing = false; clearInterval(replay.timer); return replayStep(); }
 
@@ -2073,11 +2530,45 @@
     }
     if (act === 'clearTrade') { trade.outA = []; trade.outB = []; return render(); }
     if (act === 'review') return showReview(Number(el.dataset.i));
-    if (act === 'saveNow') { save(); toast('已保存'); return; }
+    if (act === 'saveNow') { save(); toast('已保存到当前槽位'); if (!$('#modal').classList.contains('hidden')) showMenu(); return; }
+    if (act === 'slotSave') {
+      const sid = el.dataset.slot;
+      setActiveSlot(sid);
+      save(sid);
+      toast(`已保存到 ${SLOTS.find((x) => x.id === sid)?.name || sid}`);
+      showMenu();
+      return;
+    }
+    if (act === 'slotLoad') {
+      const sid = el.dataset.slot;
+      load(sid).then((ok) => {
+        if (!ok) return toast('读取存档失败', 'err');
+        $('#modal').classList.add('hidden');
+        view = 'dashboard';
+        render();
+        toast(`已读取 ${SLOTS.find((x) => x.id === sid)?.name || sid}`);
+      });
+      return;
+    }
+    if (act === 'slotDel') {
+      const sid = el.dataset.slot;
+      if (!confirm(`确定删除 ${SLOTS.find((x) => x.id === sid)?.name || sid}？`)) return;
+      SaveDB.del(sid).then(() => {
+        setSlotMeta(sid, null);
+        toast('存档已删除');
+        showMenu();
+      });
+      return;
+    }
+    if (act === 'newCareer') {
+      $('#modal').classList.add('hidden');
+      pickTeam();
+      return;
+    }
     if (act === 'exportSave') return exportSave();
     if (act === 'resetSave') {
-      if (!confirm('放弃当前进度，重新选择球队？')) return;
-      localStorage.removeItem('nbagm.save'); localStorage.removeItem('nbagm.savedAt'); location.reload();
+      if (!confirm('放弃当前槽位进度，重新选择球队？')) return;
+      SaveDB.del(activeSlot).then(() => { setSlotMeta(activeSlot, null); location.reload(); });
       return;
     }
     if (act === 'staffHire') { const r = O.hireStaff(state, el.dataset.id); if (!r.ok) return toast(r.msg, 'err'); save(); return render(); }
@@ -2204,12 +2695,69 @@
   }
 
   function advance(n) {
+    if (!state) return;
+    if (state.phase === 'offseason' && state.off && state.off.step === 'draft') return;
     for (let i = 0; i < n; i++) {
-      if (state.phase === 'offseason') break;
+      if (state.phase === 'offseason' && state.off && state.off.step === 'draft') break;
+      const beforePhase = state.phase;
       stepDay();
+      if (beforePhase !== state.phase) break;
     }
     save();
     render();
+  }
+
+  function fastToDeadline() {
+    if (!state || state.phase !== 'regular' || !state.deadline) return;
+    if (state.date >= state.deadline) { toast('交易截止日已过'); return; }
+    let guard = 0;
+    while (state.phase === 'regular' && state.date < state.deadline && guard++ < 150) stepDay();
+    save(); render();
+    toast(`已推进到交易截止日 ${state.date}`);
+  }
+
+  function fastToRegularEnd() {
+    if (!state || state.phase !== 'regular') return;
+    let guard = 0;
+    while (state.phase === 'regular' && guard++ < 220) stepDay();
+    save(); render();
+    toast('常规赛已结束，进入季后赛');
+  }
+
+  function fastToNextPlayoff() {
+    if (!state || state.phase !== 'playoffs' || !state.playoffs) return;
+    const myS = () => state.playoffs && state.playoffs.series.find((x) => (x.a === state.userTeam || x.b === state.userTeam) && !x.done);
+    let guard = 0;
+    while (state.phase === 'playoffs' && guard++ < 20) {
+      const s = myS();
+      if (s && (!s.next || s.next <= state.date)) break;
+      stepDay();
+    }
+    save(); render();
+  }
+
+  function fastPlayoffRound() {
+    if (!state || state.phase !== 'playoffs' || !state.playoffs) return;
+    const startRound = state.playoffs.round;
+    const startStage = state.playoffs.stage;
+    let guard = 0;
+    while (state.phase === 'playoffs' && state.playoffs && state.playoffs.round === startRound && state.playoffs.stage === startStage && guard++ < 40) {
+      stepDay();
+    }
+    save(); render();
+  }
+
+  function fastPlayoffsEnd() {
+    if (!state || state.phase !== 'playoffs') return;
+    let guard = 0;
+    while (state.phase === 'playoffs' && guard++ < 100) stepDay();
+    save(); render();
+    toast('季后赛结束，进入休赛期选秀');
+  }
+
+  function hideFastMenu() {
+    const m = document.getElementById('fastMenu');
+    if (m) m.classList.add('hidden');
   }
 
   // play the next game now: walk the calendar to it first so fatigue and
@@ -2243,13 +2791,28 @@
     render();
   }
 
-  document.getElementById('advance').addEventListener('click', () => advance(1));
+  document.getElementById('advance').addEventListener('click', () => { hideFastMenu(); advance(1); });
+  document.getElementById('btnFastMenu').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const m = document.getElementById('fastMenu');
+    if (m) m.classList.toggle('hidden');
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#advGroup')) hideFastMenu();
+  });
   document.getElementById('btnSave').addEventListener('click', () => { save(); const b = document.getElementById('btnSave'); b.textContent = '已保存'; setTimeout(() => (b.textContent = '保存'), 1200); });
   document.getElementById('btnMenu').addEventListener('click', showMenu);
   document.addEventListener('keydown', (e) => {
-    if (e.code === 'Space' && !['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
+    if (e.key === 'Escape') {
+      const modal = $('#modal');
+      if (modal && !modal.classList.contains('hidden')) modal.classList.add('hidden');
+      hideFastMenu();
+      return;
+    }
+    const modalOpen = $('#modal') && !$('#modal').classList.contains('hidden');
+    if (e.code === 'Space' && !modalOpen && view !== 'live' && !['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
       e.preventDefault();
-      if (state && state.phase !== 'offseason') advance(1);
+      if (state && !(state.phase === 'offseason' && state.off && state.off.step === 'draft')) advance(1);
     }
   });
 

@@ -181,6 +181,34 @@
       return five.length === 5 ? five : null;
     }
 
+    function refreshRatings(abbr) {
+      const five = onCourt[abbr];
+      if (!five || !five.length) return;
+      const ctx = ctxOf(abbr);
+      const r = root.Core.lineupRating(five, ctx.tactics);
+      ctx.off = r.off;
+      ctx.def = r.def;
+      ctx.reb = r.reb;
+      ctx.pace = r.pace;
+    }
+
+    function primaryHandler(five, excludeId) {
+      const pool = five.filter((p) => p.id !== excludeId);
+      const list = pool.length ? pool : five;
+      return list.slice().sort((a, b) =>
+        ((b.pos === 'PG' ? 14 : b.pos === 'SG' ? 6 : 0) + (b.handle || 50) * 0.7 + (b.pass || 50) * 0.5)
+        - ((a.pos === 'PG' ? 14 : a.pos === 'SG' ? 6 : 0) + (a.handle || 50) * 0.7 + (a.pass || 50) * 0.5))[0];
+    }
+
+    function primaryScreener(five, excludeA, excludeB) {
+      const pool = five.filter((p) => p.id !== excludeA && p.id !== excludeB);
+      const list = pool.length ? pool : five.filter((p) => p.id !== excludeA);
+      if (!list.length) return null;
+      return list.slice().sort((a, b) =>
+        ((b.pos === 'C' ? 18 : b.pos === 'PF' ? 12 : 0) + (b.str || 50) * 0.5 + (b.h || 78) * 0.5)
+        - ((a.pos === 'C' ? 18 : a.pos === 'PF' ? 12 : 0) + (a.str || 50) * 0.5 + (a.h || 78) * 0.5))[0];
+    }
+
     function substitute(abbr) {
       const ctx = ctxOf(abbr);
       const five = onCourt[abbr];
@@ -190,6 +218,7 @@
       // players in foul trouble sit
       const fixed = next.map((p) => (box[p.id].pf >= 5 ? pool.find((q) => !next.includes(q) && box[q.id].pf < 5) || p : p));
       onCourt[abbr] = fixed;
+      refreshRatings(abbr);
       return five.filter((p) => !fixed.includes(p));
     }
 
@@ -206,6 +235,7 @@
         pool.splice(pool.indexOf(rep), 1);
         hot[rep.id] = 0;
       }
+      refreshRatings(abbr);
     }
 
     function award(abbr, pts) {
@@ -219,10 +249,17 @@
       onCourt[abbr].forEach((p) => { secs[p.id] += seconds; });
     }
 
-    function resolve(offAbbr, defAbbr, q, clock, clutch) {
+    let nextEntry = { kind: 'tip', pid: null };
+    const timeouts = { [homeAbbr]: 7, [awayAbbr]: 7 };
+
+    function resolve(offAbbr, defAbbr, q, clockStart, dur, clutch) {
       const off = ctxOf(offAbbr), def = ctxOf(defAbbr);
       const five = onCourt[offAbbr], dfive = onCourt[defAbbr];
       const oStats = totals[offAbbr], dStats = totals[defAbbr];
+      const entry = nextEntry.kind;
+      const entryPid = nextEntry.pid;
+      const clockEnd = Math.max(0, Math.round(clockStart - dur));
+      const pg = primaryHandler(five);
 
       // turnovers: four flavours, so the play-by-play reads like basketball
       const tovP = TUNE.tovRate * (1 + (0.5 - off.off / 130) * 0.55);
@@ -235,20 +272,35 @@
         if (kind === 'badpass' || (kind === 'lostball' && RNG.chance(0.7))) {
           thief = pickWeighted(dfive, (p) => (p.pdef || 50) ** 1.8 * (kind === 'badpass' ? (p.diq || 50) : (p.spd || 50)));
           if (thief) { box[thief.id].stl++; dStats.stl++; }
-        } else {
-          // offensive foul / travel: a whistle, a personal foul, no steal
-          box[handler.id].pf++; oStats.pf++; dStats.pf++;
+        } else if (kind === 'offfoul') {
+          box[handler.id].pf++; oStats.pf++;
         }
-        events.push({ q, clock, team: offAbbr, action: 'turnover', kind, pid: handler.id, made: false, pts: 0, steal: thief ? thief.id : null });
+        const target = five.find((p) => p.id !== handler.id) || handler;
+        nextEntry = thief ? { kind: 'steal', pid: thief.id } : { kind: 'dead', pid: null };
+        events.push({
+          q, clock: clockEnd, clockStart: Math.round(clockStart), dur: Math.round(dur),
+          team: offAbbr, action: 'turnover', kind, play: 'pnr', entry, entryPid,
+          handler: handler.id, passTarget: target.id, pid: handler.id, made: false, pts: 0,
+          steal: thief ? thief.id : null,
+        });
         return 0;
       }
 
       let action = pickAction(off.tactics);
+      // Fast breaks only happen off a live rebound or steal (never off an inbound!)
+      if (action === 'transition' && entry !== 'rebound' && entry !== 'steal') {
+        action = RNG.chance(0.5) ? 'pnr' : 'spot';
+      }
+      if ((entry === 'steal') && RNG.chance(0.62)) action = 'transition';
       // last three minutes, one-possession game: clear out and let the star go to work
-      if (clutch && RNG.chance(0.36)) action = RNG.chance(0.7) ? 'iso' : 'pnr';
+      if (clutch && RNG.chance(0.38)) action = RNG.chance(0.68) ? 'iso' : 'pnr';
+
       const shooter = chooseShooter(off, action, five, clutch);
       const mix = TUNE.shotMix[action];
       const shotType = pickWeighted(['rim', 'mid', 'three'], (k) => mix[k]);
+      const screener = primaryScreener(five, pg ? pg.id : null, shooter.id);
+      const handler = (action === 'iso' || action === 'pnr') && (shooter.handle || 50) >= 65
+        ? shooter : (pg || shooter);
 
       // shooting foul before the shot
       const foulP = shotType === 'rim' ? TUNE.foulRim : shotType === 'three' ? TUNE.foulThree : TUNE.foulMid;
@@ -256,13 +308,27 @@
         const ftN = shotType === 'three' ? 3 : 2;
         const ftPct = clamp(0.60 + ((shooter.ft || 70) - 70) * 0.006, 0.42, 0.94);
         let made = 0;
-        for (let i = 0; i < ftN; i++) if (RNG.chance(ftPct)) made++;
+        const ftSeq = [];
+        for (let i = 0; i < ftN; i++) {
+          const ok = RNG.chance(ftPct);
+          ftSeq.push(ok);
+          if (ok) made++;
+        }
         box[shooter.id].ftm += made; box[shooter.id].fta += ftN; box[shooter.id].pts += made;
         oStats.ftm += made; oStats.fta += ftN; oStats.pts += made;
         award(offAbbr, made);
         const df = chooseDefender(def, dfive, action, shotType);
         box[df.id].pf++; dStats.pf++;
-        events.push({ q, clock, team: offAbbr, action: 'foul', kind: 'shooting', pid: shooter.id, made: made > 0, pts: made, ft: true });
+        const lastMade = ftSeq[ftSeq.length - 1];
+        const ftReb = lastMade ? null : pickWeighted(dfive, (p) => (p.reb || 50) ** 1.8);
+        nextEntry = lastMade ? { kind: 'inbound', pid: null } : { kind: 'rebound', pid: ftReb ? ftReb.id : null };
+        events.push({
+          q, clock: clockEnd, clockStart: Math.round(clockStart), dur: Math.round(dur),
+          team: offAbbr, action: 'foul', kind: 'shooting', play: action, entry, entryPid,
+          handler: handler.id, screener: screener ? screener.id : null,
+          shot: shotType, pid: shooter.id, defender: df.id, made: made > 0, pts: made,
+          ft: true, fta: ftN, ftm: made, ftSeq, reb: ftReb ? ftReb.id : null,
+        });
         return made;
       }
 
@@ -288,7 +354,8 @@
       box[shooter.id].fga++;
       if (shotType === 'three') { box[shooter.id].tpa++; oStats.tpa++; } else oStats.fga2 = (oStats.fga2 || 0) + 1;
       oStats.fga++;
-      if (blocked) { const df = chooseDefender(def, dfive, action, shotType); box[df.id].blk++; dStats.blk++; }
+      let blocker = null;
+      if (blocked) { blocker = defender; box[blocker.id].blk++; dStats.blk++; }
 
       let pts = 0;
       if (made) {
@@ -298,13 +365,40 @@
         oStats.fgm++; oStats.pts += pts;
         award(offAbbr, pts);
         hot[shooter.id] = clamp((hot[shooter.id] || 0) + 1, -2, 4);
-        // assist
+        // assist (iso rarely assisted; spot/cut/offscreen almost always assisted)
         let passer = null;
-        if (RNG.chance(shotType === 'three' ? 0.90 : 0.63)) {
+        const astP = action === 'iso' ? 0.18 : shotType === 'three' ? 0.90 : 0.66;
+        if (RNG.chance(astP)) {
           passer = pickWeighted(five.filter((p) => p !== shooter), (p) => (p.pass || 50) ** 2.2 * (p.usage * 25 + 0.4));
           if (passer) { box[passer.id].ast++; oStats.ast = (oStats.ast || 0) + 1; }
         }
-        events.push({ q, clock, team: offAbbr, action: 'make', play: action, pid: shooter.id, made: true, pts, shot: shotType, ast: passer ? passer.id : null, clutch: !!clutch });
+        // and-one bonus free throw
+        const andOneP = shotType === 'rim' ? TUNE.andOne : shotType === 'mid' ? TUNE.andOne * 0.42 : TUNE.andOne * 0.10;
+        let andOne = false;
+        let bonusMade = 0;
+        if (RNG.chance(andOneP)) {
+          andOne = true;
+          box[defender.id].pf++; dStats.pf++;
+          const ftPct = clamp(0.60 + ((shooter.ft || 70) - 70) * 0.006, 0.42, 0.94);
+          bonusMade = RNG.chance(ftPct) ? 1 : 0;
+          box[shooter.id].fta += 1; oStats.fta += 1;
+          if (bonusMade) {
+            box[shooter.id].ftm += 1; box[shooter.id].pts += 1;
+            oStats.ftm += 1; oStats.pts += 1;
+            award(offAbbr, 1);
+            pts += 1;
+          }
+        }
+        nextEntry = { kind: 'inbound', pid: null };
+        events.push({
+          q, clock: clockEnd, clockStart: Math.round(clockStart), dur: Math.round(dur),
+          team: offAbbr, action: 'make', play: action, entry, entryPid,
+          handler: (passer && action !== 'post') ? passer.id : handler.id,
+          screener: screener ? screener.id : null,
+          pid: shooter.id, defender: defender.id,
+          made: true, pts, shot: shotType, ast: passer ? passer.id : null, clutch: !!clutch,
+          andOne, bonusFt: bonusMade, hot: hot[shooter.id],
+        });
         return pts;
       }
       hot[shooter.id] = clamp((hot[shooter.id] || 0) - 1, -2, 4);
@@ -316,12 +410,11 @@
       if (RNG.chance(orbP)) {
         const reb = pickWeighted(five, (p) => (p.reb || 50) ** 1.8);
         box[reb.id].reb++; box[reb.id].oreb++; oStats.reb++; oStats.oreb++;
-        // second chance always produces another attempt
-        const putback = RNG.chance(0.5);
+        const putback = RNG.chance(0.55);
         const t2 = putback ? 'rim' : 'three';
         const sh2 = putback
-          ? pickWeighted(five, (p) => (p.ins || 50) ** 1.6 * (p.h > 80 ? 1.6 : 1))
-          : pickWeighted(five, (p) => (p.three || 40) ** 1.8);
+          ? reb
+          : pickWeighted(five.filter((p) => p !== reb).length ? five.filter((p) => p !== reb) : five, (p) => (p.three || 40) ** 1.8);
         const df2 = chooseDefender(def, dfive, 'cut', t2);
         const defSkill2 = t2 === 'rim' ? df2.idef : df2.pdef;
         const base2 = t2 === 'rim' ? TUNE.rimPct + 0.03 : TUNE.threePct - 0.01;
@@ -336,15 +429,39 @@
           box[sh2.id].fgm++; box[sh2.id].pts += pts2;
           if (t2 === 'three') { box[sh2.id].tpm++; oStats.tpm++; }
           oStats.fgm++; oStats.pts += pts2; award(offAbbr, pts2);
-          events.push({ q, clock, team: offAbbr, action: 'secondChance', pid: sh2.id, made: true, pts: pts2, shot: t2, oreb: reb.id });
+          nextEntry = { kind: 'inbound', pid: null };
+          events.push({
+            q, clock: clockEnd, clockStart: Math.round(clockStart), dur: Math.round(dur),
+            team: offAbbr, action: 'secondChance', play: action, entry, entryPid,
+            handler: handler.id, screener: screener ? screener.id : null,
+            pid: sh2.id, firstPid: shooter.id, firstShot: shotType, blocked: !!blocked, blocker: blocker ? blocker.id : null,
+            made: true, pts: pts2, shot: t2, oreb: reb.id, clutch: !!clutch,
+          });
           return pts2;
         }
-        events.push({ q, clock, team: offAbbr, action: 'secondChanceMiss', pid: sh2.id, made: false, pts: 0, shot: t2, oreb: reb.id });
+        const dreb2 = pickWeighted(dfive, (p) => (p.reb || 50) ** 1.8);
+        box[dreb2.id].reb++; dStats.reb++;
+        nextEntry = { kind: 'rebound', pid: dreb2.id };
+        events.push({
+          q, clock: clockEnd, clockStart: Math.round(clockStart), dur: Math.round(dur),
+          team: offAbbr, action: 'secondChanceMiss', play: action, entry, entryPid,
+          handler: handler.id, screener: screener ? screener.id : null,
+          pid: sh2.id, firstPid: shooter.id, firstShot: shotType, blocked: !!blocked, blocker: blocker ? blocker.id : null,
+          made: false, pts: 0, shot: t2, oreb: reb.id, reb: dreb2.id, clutch: !!clutch,
+        });
         return 0;
       }
       const dreb = pickWeighted(dfive, (p) => (p.reb || 50) ** 1.8);
       box[dreb.id].reb++; dStats.reb++;
-      events.push({ q, clock, team: offAbbr, action: 'miss', play: action, pid: shooter.id, made: false, pts: 0, shot: shotType, reb: dreb.id, clutch: !!clutch });
+      nextEntry = { kind: 'rebound', pid: dreb.id };
+      events.push({
+        q, clock: clockEnd, clockStart: Math.round(clockStart), dur: Math.round(dur),
+        team: offAbbr, action: 'miss', play: action, entry, entryPid,
+        handler: handler.id, screener: screener ? screener.id : null,
+        pid: shooter.id, defender: defender.id,
+        blocked: !!blocked, blocker: blocker ? blocker.id : null,
+        made: false, pts: 0, shot: shotType, reb: dreb.id, clutch: !!clutch,
+      });
       return 0;
     }
 
@@ -372,6 +489,18 @@
       const out = onCourt[abbr].filter((p) => !five.includes(p));
       onCourt[abbr] = five.slice().sort((a, b) => (POS_IDX[a.pos] || 3) - (POS_IDX[b.pos] || 3));
       out.forEach((p) => { hot[p.id] = 0; });
+      refreshRatings(abbr);
+    }
+
+    function callTimeout(abbr) {
+      if (!timeouts[abbr] || timeouts[abbr] <= 0) return { ok: false, msg: '本场暂停已用完', left: 0 };
+      timeouts[abbr] -= 1;
+      // cool down opponent hot hands & execute any queued substitution right away
+      const opp = abbr === homeAbbr ? awayAbbr : homeAbbr;
+      onCourt[opp].forEach((p) => { if ((hot[p.id] || 0) > 0) hot[p.id] = Math.max(0, hot[p.id] - 2); });
+      applyPending(abbr);
+      nextEntry = { kind: 'dead', pid: null };
+      return { ok: true, left: timeouts[abbr] };
     }
 
     function startQuarter() {
@@ -386,7 +515,10 @@
       applyPending(awayAbbr);
       onCourt[homeAbbr] = pinnedFive(homeAbbr) || remainingFive(H);
       onCourt[awayAbbr] = pinnedFive(awayAbbr) || remainingFive(A);
+      refreshRatings(homeAbbr);
+      refreshRatings(awayAbbr);
       offNow = isOt ? (q % 2 ? homeAbbr : awayAbbr) : (q % 2 === 1 ? firstOff : firstOff === homeAbbr ? awayAbbr : homeAbbr);
+      nextEntry = { kind: (q === 1 || isOt) ? 'tip' : 'inbound', pid: null };
       nextSub = 0;
       return true;
     }
@@ -399,9 +531,10 @@
       const subsAt = isOt ? [150] : [420, 180];
       const margin = Math.abs(score[homeAbbr] - score[awayAbbr]);
       const clutch = q === quarters && clock < 240 && margin <= 9;
-      const dur = clutch ? RNG.range(9, 22) : RNG.range(6, 22);
+      const avgPace = clamp(((H.pace || 1) + (A.pace || 1)) / 2, 0.82, 1.22);
+      const dur = clamp((clutch ? RNG.range(10, 21) : RNG.range(7, 21)) / avgPace, 5, 23);
       const used = Math.min(dur, clock);
-      resolve(offNow, offNow === homeAbbr ? awayAbbr : homeAbbr, q, Math.round(clock), clutch);
+      resolve(offNow, offNow === homeAbbr ? awayAbbr : homeAbbr, q, clock, used, clutch);
       addTime(offNow, used);
       addTime(offNow === homeAbbr ? awayAbbr : homeAbbr, used);
       clock -= used;
@@ -484,6 +617,10 @@
       get box() { return box; },
       get minutes() { const m = {}; Object.keys(secs).forEach((id) => { m[id] = secs[id] / 60; }); return m; },
       get totals() { return totals; },
+      get clock() { return Math.max(0, Math.round(clock)); },
+      get hot() { return { ...hot }; },
+      timeoutsLeft: (abbr) => timeouts[abbr] || 0,
+      callTimeout,
       setFive(abbr, ids) { pending[abbr] = ids.slice(0, 5); },
       setAutoSub(abbr, on) { autoSub[abbr] = !!on; },
       autoSub: (abbr) => autoSub[abbr],

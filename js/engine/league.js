@@ -309,6 +309,7 @@
         * (1 + Math.max(0, r.min - 28) / 30)
         * (1 + Math.max(0, (p.fatigue || 0) - 50) / 60)
         * (1 + (p.injuryRisk || 0) * 1.8)   // injury history and fragility
+        * (p.trait === 'fragile' ? 1.45 : 1)
         * (1 + Math.min(0.8, (p.injuryHistory || 0) * 0.15));   // recurrence: an injury makes the next one likelier
       if (!p.injDays && root.Injury && RNG.chance(risk)) {
         const inj = root.Injury.injure(state, p, RNG, (p.injuryRisk || 0) * 0.8);
@@ -407,6 +408,10 @@
       state.date = addDays(state.date, 1);
     } else if (state.phase === 'offseason') {
       state.date = addDays(state.date, 1);
+      if (root.Office && root.Office.tickNegotiations) {
+        const news = root.Office.tickNegotiations(state);
+        if (news.length) events.notes.push({ type: 'nego', title: news[0] });
+      }
     }
     return events;
   }
@@ -437,14 +442,9 @@
     state.playoffs = po;
   }
 
-  function playSeriesGame(state, s) {
-    if (s.done) return null;
-    const played = s.wa + s.wb;
-    const homeIsA = [0, 0, 1, 1, 0, 1, 0][played] === 0;
-    const h = homeIsA ? s.a : s.b;
-    const a = homeIsA ? s.b : s.a;
-    const res = root.Sim.playGame(state, h, a, { events: false });
-    if (!res) return null;
+  function applySeriesResult(state, s, res) {
+    const h = res.home.team;
+    const a = res.away.team;
     const winner = res.home.score > res.away.score ? h : a;
     accumulate(state, h, res.home, { playoff: true, finals: s.round === 4 });
     accumulate(state, a, res.away, { playoff: true, finals: s.round === 4 });
@@ -455,6 +455,22 @@
     if (s.wa >= need || s.wb >= need) { s.done = true; s.winner = winner; }
     else s.next = addDays(state.date, 2);
     return { series: s, result: res, winner };
+  }
+
+  function nextSeriesMatchup(s) {
+    if (!s || s.done) return null;
+    const played = s.wa + s.wb;
+    const homeIsA = [0, 0, 1, 1, 0, 1, 0][played] === 0;
+    return { home: homeIsA ? s.a : s.b, away: homeIsA ? s.b : s.a };
+  }
+
+  function playSeriesGame(state, s) {
+    if (s.done) return null;
+    const m = nextSeriesMatchup(s);
+    const isUser = m.home === state.userTeam || m.away === state.userTeam;
+    const res = root.Sim.playGame(state, m.home, m.away, { events: isUser });
+    if (!res) return null;
+    return applySeriesResult(state, s, res);
   }
 
   function buildRound(po, round, pairs) {
@@ -553,6 +569,6 @@
   root.League = {
     DAY, iso, parse, addDays, diffDays,
     newLeague, buildSchedule, standings, confStandings, advanceDay, applyResult, pushInbox,
-    startPlayoffs, regularSeasonEnd, simDayGames,
+    startPlayoffs, regularSeasonEnd, simDayGames, applySeriesResult, nextSeriesMatchup,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -76,11 +76,16 @@
   function traits(p) {
     const out = [];
     if ((p.injuryHistory || 0) >= 3) out.push(`近年伤过 ${p.injuryHistory} 次，耐操度打问号`);
-    else if ((p.injuryRisk || 0) >= 0.45) out.push('伤病史明显，出勤有隐患');
+    else if ((p.injuryRisk || 0) >= 0.45 || p.trait === 'fragile') out.push('伤病史明显，出勤有隐患');
     else if ((p.injuryRisk || 0) <= 0.05) out.push('身体素质过硬，耐操');
-    if (p.lateBloomer) out.push('晚熟型，需要 3-4 年才能兑现');
-    if ((p.workEthic || 0) >= 0.7) out.push('训练态度极佳，成长曲线偏快');
-    if ((p.workEthic || 0) <= 0.25) out.push('自律性存疑，可能停滞不前');
+    // Observable personality impressions (shared across normal prospects, busts, and gems — never spoils hidden tags!)
+    if (p.trait === 'leader') out.push('在大学时期就是球队更衣室领袖');
+    else if (p.trait === 'gymrat') out.push('训练态度极佳，球馆常客');
+    else if (p.trait === 'diva') out.push('场上极具表现欲，渴望掌控球权');
+    else if (p.trait === 'competitor') out.push('好胜心极强，硬仗敢出手');
+    else if (p.trait === 'chill') out.push('性格随和好相处，但有时略显慢热');
+    else if (p.trait === 'teamfirst') out.push('团队意识出色，愿意干脏活累活');
+    if ((p.workEthic || 0) <= 0.22 && p.trait !== 'chill') out.push('自律性存疑，场外专注度有待观察');
     return out;
   }
 
@@ -118,7 +123,7 @@
     };
   }
 
-  // ---- team workout: eight invitations a year, and it buys real information ----
+  // ---- team workout: eight invitations a year; scout eye controls detection probability ----
   const WORKOUT_CAP = 8;
   function workoutsLeft(state) {
     return Math.max(0, WORKOUT_CAP - ((state.workouts || []).length));
@@ -133,17 +138,46 @@
     state.workouts = state.workouts || [];
     state.workouts.push(p.id);
     p.workedOut = true;
+
+    // Probabilistic read based on the user's scout quality (eye 55..95 -> ~38%..84%)
+    const eye = staffRating(state, state.userTeam);
+    const R = rng();
+    const detectP = clamp(0.38 + (eye - 55) * 0.0115, 0.35, 0.86);
+    const detected = R ? R.chance(detectP) : true;
+    const truthO = p.trueOvr != null ? p.trueOvr : p.ovr;
+    const truthP = p.truePot != null ? p.truePot : p.pot;
+    let text = '试训表现与录像基本吻合，没有明显的意外发现。';
+    let estOvr = p.ovr, estPot = p.pot;
+
+    if (p.bust && detected) {
+      if (p.bustType === 'mental') text = '试训访谈里态度偏散漫，对非核心定位流露出抵触——球探提醒存在更衣室与自律风险。';
+      else if (p.bustType === 'glass') text = '队医体测复查发现了隐性劳损，高强度赛程下出勤风险偏高。';
+      else text = '对抗强度一上来，投篮选择和终结都掉了一档——球探下调了对他的真实估值。';
+      estOvr = Math.round(p.ovr + (truthO - p.ovr) * 0.6);
+      estPot = Math.round(p.pot + (truthP - p.pot) * 0.55);
+    } else if ((p.gem || p.lateBloomer) && detected) {
+      text = p.superGem
+        ? '实战对抗远超录像！处理球和身体协调性惊艳，球探认为他可能是本届最大的次轮遗珠！'
+        : '试训里的表现比录像扎实得多，对抗和投射都不错，属于被严重低估的潜力股。';
+      estOvr = Math.round(p.ovr + (truthO - p.ovr) * 0.65);
+      estPot = Math.round(p.pot + (truthP - p.pot) * 0.55);
+    } else if (detected && truthP - (p.pot || truthP) >= 4) {
+      text = '动态测试和投篮手感比录像更好看，潜力可能略被低估。';
+      estPot = Math.round(p.pot + (truthP - p.pot) * 0.45);
+    } else if (detected && truthP - (p.pot || truthP) <= -4) {
+      text = '实战对抗下细节略显粗糙，上限可能没有报告写得那么乐观。';
+      estPot = Math.round(p.pot + (truthP - p.pot) * 0.45);
+    } else if (!detected && (p.bust || p.gem)) {
+      text = '试训内容中规中矩，球探暂时没有看出明显破绽或惊喜（提升球探评分可提高看破率）。';
+    }
+    p.workoutResult = { detected, text, estOvr, estPot };
     p.scout = null;                         // force the report to refresh with the workout data
     return { ok: true, msg: `${p.name} 试训结束，报告已更新` };
   }
   // what the workout actually told you
   function workoutNote(state, p) {
     if (!hasWorkout(state, p)) return null;
-    if (p.bust) return '对抗强度一上来，投篮和决策都掉了一档——球探下调了对他的预期。';
-    if (p.lateBloomer) return '试训里的表现远超录像，身体条件也好，属于值得赌的类型。';
-    const truth = p.truePot || p.pot || p.ovr;
-    if (truth - (p.pot || truth) >= 3) return '动态测试比录像更好看，潜力可能被低估了。';
-    if (truth - (p.pot || truth) <= -3) return '体测数据一般，潜力不像报告里写的那么好。';
+    if (p.workoutResult && p.workoutResult.text) return p.workoutResult.text;
     return '试训内容与球探报告基本吻合，没有新发现。';
   }
 
@@ -152,10 +186,17 @@
     const staff = clamp((scoutRating == null ? 70 : scoutRating) - 70, -20, 20);
     const certainty = clamp(base + staff * 0.8, 15, 97);
     let w = Math.max(1, Math.round(((100 - certainty) / 100) * 7));
-    if (workedOut) w = Math.max(1, Math.round(w * 0.55));   // a workout tightens the band
+    let centerO = p.ovr, centerP = p.pot;
+    if (workedOut) {
+      w = Math.max(1, Math.round(w * 0.55));
+      if (p.workoutResult) {
+        if (p.workoutResult.estOvr != null) centerO = p.workoutResult.estOvr;
+        if (p.workoutResult.estPot != null) centerP = p.workoutResult.estPot;
+      }
+    }
     return {
-      ovr: [clamp(Math.round(p.ovr) - Math.round(w * 0.6), 30, 99), clamp(Math.round(p.ovr) + Math.round(w * 0.6), 30, 99)],
-      pot: [clamp(Math.round(p.pot) - w, 30, 97), clamp(Math.round(p.pot) + w, 30, 97)],
+      ovr: [clamp(Math.round(centerO) - Math.round(w * 0.6), 30, 99), clamp(Math.round(centerO) + Math.round(w * 0.6), 30, 99)],
+      pot: [clamp(Math.round(centerP) - w, 30, 97), clamp(Math.round(centerP) + w, 30, 97)],
       w,
     };
   }
