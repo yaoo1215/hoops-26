@@ -378,11 +378,17 @@
         ['fastRegEnd', '模拟完常规赛', '进入季后赛'],
       ];
     } else if (state.phase === 'playoffs') {
-      items = [
+      const hasMyPo = !!(state.playoffs && state.playoffs.stage !== 'done'
+        && (state.playoffs.series || []).some((x) => (x.a === state.userTeam || x.b === state.userTeam) && !x.done));
+      items = hasMyPo ? [
         ['fast3', '推进 3 天', '跳过间歇'],
         ['fastNextPlayoff', '到下一场季后赛', '我的系列赛'],
         ['fastPlayoffRound', '模拟完当前轮次', ''],
         ['fastPlayoffsEnd', '模拟完季后赛', '决出总冠军'],
+      ] : [
+        ['fastPlayoffsEnd', '⏩ 模拟完季后赛', '直达休赛期选秀'],
+        ['fastPlayoffRound', '模拟完当前轮次', ''],
+        ['fast3', '推进 3 天', '跳过休赛日'],
       ];
     } else if (state.phase === 'offseason' && state.off && state.off.step === 'fa') {
       items = [
@@ -459,8 +465,8 @@
             <img src="assets/logos/${t.abbr}.png">
             <div style="min-width:0">
               <div class="vs">${ng ? (ng.home === t.abbr ? '主场迎战' : '客场挑战') : po ? '季后赛' : isOff ? (offStep === 'draft' ? '休赛期 · 第 1 步 / 共 3 步' : '休赛期 · 第 2 步 / 共 3 步') : '——'}</div>
-              <h2>${ng ? `${ng.home === t.abbr ? 'vs ' : '@ '}${opponents(ng)}` : po ? `vs ${zt(po.a === t.abbr ? po.b : po.a)}` : isOff ? (offStep === 'draft' ? '休赛期选秀大会' : '自由市场与阵容调整') : (state.phase === 'playoffs' ? '季后赛进行中' : '赛季结束')}</h2>
-              <div class="muted small">${ng ? `今天 ${state.date} · 下一场 ${ng.date}${ng.date === state.date ? '（就是今天）' : `（${L.diffDays(state.date, ng.date)} 天后）`} · 本季第 ${seasonSeries(ng)} 次交手` : po ? `系列赛 ${po.wa}-${po.wb} · ${po.best === 1 ? '一场定胜负' : '七场四胜'}` : isOff ? (offStep === 'draft' ? `今天 ${state.date} · 请先完成选秀大会，再进入自由市场` : `今天 ${state.date} · 自由市场开放中${myNegos ? `（${myNegos} 份报价谈判中）` : ''}，准备就绪后点击「开启新赛季」`) : `今天 ${state.date}`}</div>
+              <h2>${ng ? `${ng.home === t.abbr ? 'vs ' : '@ '}${opponents(ng)}` : po ? `vs ${zt(po.a === t.abbr ? po.b : po.a)}` : isOff ? (offStep === 'draft' ? '休赛期选秀大会' : '自由市场与阵容调整') : (state.phase === 'playoffs' ? '联盟季后赛进行中' : '赛季结束')}</h2>
+              <div class="muted small">${ng ? `今天 ${state.date} · 下一场 ${ng.date}${ng.date === state.date ? '（就是今天）' : `（${L.diffDays(state.date, ng.date)} 天后）`} · 本季第 ${seasonSeries(ng)} 次交手` : po ? `系列赛 ${po.wa}-${po.wb} · ${po.best === 1 ? '一场定胜负' : '七场四胜'}` : isOff ? (offStep === 'draft' ? `今天 ${state.date} · 请先完成选秀大会，再进入自由市场` : `今天 ${state.date} · 自由市场开放中${myNegos ? `（${myNegos} 份报价谈判中）` : ''}，准备就绪后点击「开启新赛季」`) : state.phase === 'playoffs' ? `今天 ${state.date} · 你本季无季后赛赛程，可直接一键模拟完季后赛进入选秀` : `今天 ${state.date}`}</div>
             </div>
             ${(ng || po) ? `<img src="assets/logos/${ng ? (ng.home === t.abbr ? ng.away : ng.home) : (po.a === t.abbr ? po.b : po.a)}.png" style="margin-left:auto">` : ''}
           </div>
@@ -481,6 +487,7 @@
             ${ng ? `<button class="btn sm ghost" data-act="jumpGame">推进到下一场</button>` : ''}
             ${!ng && po ? `<button class="btn sm primary" data-act="livePlayoff">季后赛进场执教</button>` : ''}
             ${!ng && po ? `<button class="btn sm ghost" data-act="fastNextPlayoff">推进到下场季后赛</button>` : ''}
+            ${!ng && !po && state.phase === 'playoffs' ? `<button class="btn sm primary" data-act="fastPlayoffsEnd">⏩ 一键模拟完季后赛 →</button><button class="btn sm" data-act="fastPlayoffRound">模拟完当前轮次</button><button class="btn sm ghost" data-act="view" data-view="playoff">查看对阵图</button>` : ''}
             ${isOff && offStep === 'draft' ? `<button class="btn sm primary" data-act="view" data-view="draft">🎯 前往选秀大会 →</button><button class="btn sm ghost" data-act="view" data-view="history">📖 查看上季故事</button>` : ''}
             ${isOff && offStep === 'fa' ? `<button class="btn sm primary" data-act="startSeason">🚀 开启新赛季 →</button><button class="btn sm" data-act="view" data-view="fa">✍️ 自由市场${myNegos ? ` (${myNegos})` : ''}</button><button class="btn sm ghost" data-act="view" data-view="trade">🔄 休赛期交易</button><button class="btn sm ghost" data-act="view" data-view="history">📖 上季故事</button>` : ''}
             ${!isOff && lastGame ? `<button class="btn sm ghost" data-act="view" data-view="game">上一场：${lastGame.game.hs}-${lastGame.game.as} 查看 →</button>` : ''}
@@ -813,7 +820,10 @@
           <h3 style="margin:0 0 2px">${live ? '季后赛对阵图' : '季后赛对阵预测'}</h3>
           <div class="tiny muted">${live ? (champion ? `总冠军：${champion}` : `进行中 · ${stage}`) : '按当前排名推演，7-10 名打附加赛'}</div>
         </div>
-        ${champion ? `<div class="champbadge">🏆 ${zt(champion)}</div>` : ''}
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          ${state.phase === 'playoffs' && !champion ? `<button class="btn sm" data-act="fastPlayoffRound">模拟完当前轮次</button><button class="btn sm primary" data-act="fastPlayoffsEnd">⏩ 模拟完季后赛</button>` : ''}
+          ${champion ? `<div class="champbadge">🏆 ${zt(champion)}</div>` : ''}
+        </div>
       </div>
     </div>
     <div class="bracket">
@@ -2892,8 +2902,12 @@
   function fastToNextPlayoff() {
     if (!state || state.phase !== 'playoffs' || !state.playoffs) return;
     const myS = () => state.playoffs && state.playoffs.series.find((x) => (x.a === state.userTeam || x.b === state.userTeam) && !x.done);
+    if (!myS()) {
+      toast('你本季没有季后赛赛程，可点击「模拟完季后赛」直接进入选秀');
+      return;
+    }
     let guard = 0;
-    while (state.phase === 'playoffs' && guard++ < 20) {
+    while (state.phase === 'playoffs' && guard++ < 25) {
       const s = myS();
       if (s && (!s.next || s.next <= state.date)) break;
       stepDay();
@@ -2906,7 +2920,7 @@
     const startRound = state.playoffs.round;
     const startStage = state.playoffs.stage;
     let guard = 0;
-    while (state.phase === 'playoffs' && state.playoffs && state.playoffs.round === startRound && state.playoffs.stage === startStage && guard++ < 40) {
+    while (state.phase === 'playoffs' && state.playoffs && state.playoffs.round === startRound && state.playoffs.stage === startStage && guard++ < 50) {
       stepDay();
     }
     save(); render();
@@ -2915,9 +2929,10 @@
   function fastPlayoffsEnd() {
     if (!state || state.phase !== 'playoffs') return;
     let guard = 0;
-    while (state.phase === 'playoffs' && guard++ < 100) stepDay();
+    while (state.phase === 'playoffs' && guard++ < 200) stepDay();
     save(); render();
-    toast('季后赛结束，进入休赛期选秀');
+    if (state.phase === 'offseason') toast('季后赛结束，进入休赛期选秀');
+    else toast('季后赛推进受阻，请刷新页面或联系开发者排查', 'err');
   }
 
   function hideFastMenu() {

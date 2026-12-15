@@ -331,7 +331,7 @@
   }
 
   function simDayGames(state, opts = {}) {
-    const todays = state.games.filter((g) => g.date === state.date && !g.played);
+    const todays = state.games.filter((g) => g.date <= state.date && !g.played);
     const results = [];
     for (const g of todays) {
       const isUser = g.home === state.userTeam || g.away === state.userTeam;
@@ -405,7 +405,12 @@
       }
     } else if (state.phase === 'playoffs') {
       playPlayoffDay(state, events);
-      state.date = addDays(state.date, 1);
+      if (state.phase === 'playoffs') {
+        if (root.Condition) root.Condition.recover(state);
+        state.date = addDays(state.date, 1);
+        if (root.Injury) root.Injury.daily(state, RNG);
+        else state.players.forEach((p) => { if (p.injDays > 0) p.injDays -= 1; });
+      }
     } else if (state.phase === 'offseason') {
       state.date = addDays(state.date, 1);
       if (root.Office && root.Office.tickNegotiations) {
@@ -467,9 +472,31 @@
   function playSeriesGame(state, s) {
     if (s.done) return null;
     const m = nextSeriesMatchup(s);
+    if (!m || !m.home || !m.away) {
+      s.done = true;
+      s.winner = s.a || s.b;
+      return null;
+    }
     const isUser = m.home === state.userTeam || m.away === state.userTeam;
     const res = root.Sim.playGame(state, m.home, m.away, { events: isUser });
-    if (!res) return null;
+    if (!res) {
+      // Emergency fallback so an understaffed team can never deadlock the playoff bracket
+      const ha = state.teams[m.home], aa = state.teams[m.away];
+      const hw = ha ? ha.wins : 41, aw = aa ? aa.wins : 41;
+      const winAbbr = hw >= aw ? m.home : m.away;
+      if (winAbbr === s.a) s.wa++; else s.wb++;
+      const need = s.best === 1 ? 1 : 4;
+      if (s.wa >= need || s.wb >= need) { s.done = true; s.winner = winAbbr; }
+      else s.next = addDays(state.date, 2);
+      return {
+        series: s,
+        winner: winAbbr,
+        result: {
+          home: { team: m.home, score: winAbbr === m.home ? 105 : 98, rows: [] },
+          away: { team: m.away, score: winAbbr === m.away ? 105 : 98, rows: [] },
+        },
+      };
+    }
     return applySeriesResult(state, s, res);
   }
 
@@ -538,9 +565,21 @@
   }
 
   function playPlayoffDay(state, events) {
-    const po = state.playoffs;
+    let po = state.playoffs;
+    if (!po) {
+      startPlayoffs(state);
+      po = state.playoffs;
+    }
     if (!po) return;
-    if (po.stage === 'done') return;
+    const finishPlayoffs = () => {
+      state.phase = 'offseason';
+      pushInbox(state, { type: 'champion', title: `总冠军：${po.champion || '-'}`, body: `${po.champion || '-'} 夺冠，赛季结束。` });
+      root.Office.finishSeason(state);
+    };
+    if (po.stage === 'done') {
+      finishPlayoffs();
+      return;
+    }
     const today = state.date;
     let played = false;
     for (const s of po.series) {
@@ -555,13 +594,13 @@
         });
       }
     }
-    if (po.series.every((s) => s.done) && !played) {
+    if (po.series.every((s) => s.done)) {
       advancePlayoffRound(state);
-      po.series.forEach((s) => { s.next = state.date; });
       if (po.stage === 'done') {
-        state.phase = 'offseason';
-        pushInbox(state, { type: 'champion', title: `总冠军：${po.champion}`, body: `${po.champion} 夺冠，赛季结束。` });
-        root.Office.finishSeason(state);
+        finishPlayoffs();
+      } else {
+        const nextDate = played ? addDays(today, 2) : today;
+        po.series.forEach((s) => { s.next = nextDate; });
       }
     }
   }
