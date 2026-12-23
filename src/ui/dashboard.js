@@ -8,6 +8,7 @@ import { Owner } from '../engine/owner.js';
 import { Draft } from '../engine/draft.js';
 import { Trade } from '../engine/trade.js';
 import { showDirectionModal, showInterviewHallModal } from './owner-view.js';
+import { showSeasonReviewModal } from './review-modal.js';
 
 export function renderDashboard(ctx, root) {
   const { state, goTab, startLiveGame, refresh, jumpHijack, fastForward } = ctx;
@@ -46,6 +47,7 @@ export function renderDashboard(ctx, root) {
             <button class="btn ${off.drafted ? 'primary' : ''}" data-dash-act="goFA">② 自由市场补强 →</button>
             <button class="btn ok" data-dash-act="newSeason">③ 开启 ${state.season}-${String(state.season + 1).slice(2)} 新赛季 →</button>
           `}
+          ${state.review ? '<button class="btn info" data-dash-act="openReview">📖 赛季总结与年度故事</button>' : ''}
         </div>
       </div>
     `;
@@ -189,13 +191,16 @@ export function renderDashboard(ctx, root) {
       </div>
 
       <div class="card">
-        <h3>总经理收件箱</h3>
+        <h3>
+          <span>总经理收件箱 ${(state.inbox || []).filter((m) => !m.read).length ? `<span class="pill o">${(state.inbox || []).filter((m) => !m.read).length} 未读</span>` : ''}</span>
+          <button class="btn sm ghost" data-dash-act="readAll">全部已阅</button>
+        </h3>
         <div class="inbox scroll">
-          ${(state.inbox || []).slice(0, 12).map((m) => `
+          ${(state.inbox || []).slice(0, 16).map((m) => `
             <div class="msg ${m.read ? 'read' : ''}" data-read-msg="${esc(m.id)}">
               <div class="dot"></div>
               <div style="min-width:0;flex:1">
-                <div class="t"><b>${esc(m.title)}</b></div>
+                <div class="t"><b>${esc(m.title)}</b>${m.review ? ' <span class="pill b">点击读年度故事</span>' : ''}</div>
                 <div class="tiny muted">${esc(m.body)}</div>
                 <div class="d">${esc(m.date)}</div>
               </div>
@@ -219,13 +224,27 @@ export function renderDashboard(ctx, root) {
     const rd = e.target.closest('[data-read-msg]');
     if (rd) {
       const m = state.inbox.find((x) => x.id === rd.dataset.readMsg);
-      if (m) m.read = true;
+      if (m) {
+        m.read = true;
+        if (m.review) {
+          const rev = state.review || (state.history && state.history[0] && state.history[0].review);
+          if (rev) { refresh(); showSeasonReviewModal(ctx, rev); return; }
+        }
+      }
       refresh();
       return;
     }
     const actEl = e.target.closest('[data-dash-act]');
     if (!actEl) return;
     const act = actEl.dataset.dashAct;
+    if (act === 'readAll') {
+      const unread = (state.inbox || []).filter((m) => !m.read);
+      unread.forEach((m) => { m.read = true; });
+      toast(unread.length ? `已将 ${unread.length} 条消息全部标为已阅` : '收件箱已是全部已阅');
+      refresh();
+      return;
+    }
+    if (act === 'openReview' && state.review) { showSeasonReviewModal(ctx, state.review); return; }
     if (act === 'goDraft') goTab('draft');
     else if (act === 'goFA') goTab('fa');
     else if (act === 'goOwner') goTab('owner');

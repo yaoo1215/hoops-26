@@ -3,6 +3,7 @@ import { esc, pName, tName, tShort, ovrSpan, fmtM, logoImg, toast } from './dom.
 import { League } from '../engine/league.js';
 import { Staff } from '../engine/staff.js';
 import { showPlayerModal } from './player-modal.js';
+import { showSeasonReviewModal } from './review-modal.js';
 
 let subTab = 'standings';
 
@@ -174,9 +175,9 @@ export function renderStatsStandings(ctx, root) {
         <h3>联盟历史冠军与奖项</h3>
         ${state.history.length ? `
           <table>
-            <thead><tr><th>赛季</th><th>总冠军</th><th>MVP</th><th>DPOY</th><th>FMVP</th><th>最佳新秀</th></tr></thead>
+            <thead><tr><th>赛季</th><th>总冠军</th><th>MVP</th><th>DPOY</th><th>FMVP</th><th>最佳新秀</th><th></th></tr></thead>
             <tbody>
-              ${state.history.map((h) => `
+              ${state.history.map((h, idx) => `
                 <tr>
                   <td class="mono">${h.season - 1}-${String(h.season).slice(2)}</td>
                   <td><b>${esc(tName(h.champion))}</b></td>
@@ -184,6 +185,7 @@ export function renderStatsStandings(ctx, root) {
                   <td>${esc(pName(h.dpoy))}</td>
                   <td>${esc(pName(h.fmvp))}</td>
                   <td>${esc(pName(h.roy))}</td>
+                  <td class="right">${h.review ? `<button class="btn sm info" data-open-rev="${idx}">📖 年度故事</button>` : ''}</td>
                 </tr>
               `).join('')}
             </tbody>
@@ -205,6 +207,12 @@ export function renderStatsStandings(ctx, root) {
   root.onclick = (e) => {
     const tab = e.target.closest('[data-st-tab]');
     if (tab) { subTab = tab.dataset.stTab; renderStatsStandings(ctx, root); return; }
+    const rev = e.target.closest('[data-open-rev]');
+    if (rev) {
+      const h = state.history[Number(rev.dataset.openRev)];
+      if (h && h.review) showSeasonReviewModal(ctx, h.review);
+      return;
+    }
     const pl = e.target.closest('[data-open-p]');
     if (pl) { showPlayerModal(ctx, pl.dataset.openP); return; }
     const hire = e.target.closest('[data-hire]');

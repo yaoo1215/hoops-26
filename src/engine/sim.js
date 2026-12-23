@@ -3,12 +3,13 @@
 import { RNG, clamp, effOvr, rotation, bestFive, lineupRating, POS_IDX } from './core.js';
 import { isOut } from './injury.js';
 import { Staff } from './staff.js';
+import { Profile } from './profile.js';
 
 export const TUNE = {
-  rimPct: 0.650,
-  midPct: 0.422,
-  threePct: 0.342,
-  tovRate: 0.132,
+  rimPct: 0.662,
+  midPct: 0.432,
+  threePct: 0.335,
+  tovRate: 0.137,
   orbRate: 0.232,
   homeAdv: 0.021,
   foulRim: 0.198,
@@ -57,15 +58,16 @@ function buildContext(teamAbbr, players, tactics, isHome, teamState) {
   }
   const five0 = bestFive([...minutes.keys()], (p) => (minutes.get(p) || 0) * 0.02);
   const r = lineupRating(five0, t);
+  const spacing = Profile.computeSpacing(five0);
   const wUsage = roster.map((p) => ({ p, w: usageWeight(p) }));
   const tw = wUsage.reduce((a, x) => a + x.w, 0) || 1;
   wUsage.forEach((x) => { x.p.usage = x.w / tw; });
   const shareRaw = roster.map((p) => Math.pow(Math.max(4, (p.ovr || 72) - 62), 1.08));
   const shareSum = shareRaw.reduce((a, b) => a + b, 0) || 1;
-  roster.forEach((p, i) => { p.share = shareRaw[i] / shareSum; });
+  roster.forEach((p, i) => { p.share = shareRaw[i] / shareSum; Profile.ensureProfile(p); });
   return {
     team: teamAbbr, roster, minutes, tactics: t,
-    off: r.off, def: r.def, reb: r.reb, pace: r.pace,
+    off: r.off, def: r.def, reb: r.reb, pace: r.pace, spacing,
     isHome, usage: wUsage, chemMul: 0.975 + (chem / 100) * 0.05,
   };
 }
@@ -97,29 +99,42 @@ function pickAction(t) {
 function chooseShooter(ctx, action, five, clutch) {
   let skill;
   let roleMul = () => 1;
+  const tend = (p) => (p.tendency || Profile.ensureProfile(p).tendency);
   switch (action) {
     case 'spot':
       skill = (p) => p.three || 65;
-      roleMul = (p) => ((p.three || 55) < 58 ? 0.025 : Math.pow(clamp(((p.three || 65) - 52) / 36, 0.04, 1.25), 2.0));
+      roleMul = (p) => {
+        const t3 = tend(p).three;
+        if ((p.three || 55) < 58 || t3 <= 8) return 0.02;
+        return Math.pow(clamp(t3 / 40, 0.08, 1.55), 1.55) * (p.offRole === 'stretchBig' ? 1.15 : 1);
+      };
       break;
     case 'offscreen':
       skill = (p) => 0.6 * (p.three || 65) + 0.4 * (p.mid || 68);
-      roleMul = (p) => ((p.three || 55) < 58 ? 0.05 : Math.pow(clamp((0.65 * (p.three || 65) + 0.35 * (p.mid || 68) - 52) / 36, 0.08, 1.22), 1.7));
+      roleMul = (p) => {
+        const t = tend(p);
+        if ((p.three || 55) < 58 && t.mid < 20) return 0.04;
+        return Math.pow(clamp((t.three * 0.7 + t.mid * 0.5) / 36, 0.08, 1.45), 1.4);
+      };
       break;
     case 'post':
       skill = (p) => 0.75 * (p.ins || 66) + 0.25 * (p.str || 66) + ((p.h || 79) - 79) * 1.4;
-      roleMul = (p) => Math.pow(clamp(((p.ins || 66) + ((p.h || 78) - 76) * 2.2) / 80, 0.22, 1.32), 1.4);
+      roleMul = (p) => {
+        const roleBoost = p.offRole === 'postBig' ? 1.35 : p.offRole === 'blueCenter' ? 1.15 : 1;
+        return roleBoost * Math.pow(clamp(((p.ins || 66) + ((p.h || 78) - 76) * 2.2) / 80, 0.22, 1.32), 1.4);
+      };
       break;
     case 'pnr':
       skill = (p) => 0.45 * (p.handle || 68) + 0.3 * (p.pass || 66) + 0.25 * (p.three || 70);
-      roleMul = (p) => clamp(((p.handle || 65) + 12) / 84, 0.48, 1.18);
+      roleMul = (p) => clamp(((p.handle || 65) + 12) / 84, 0.48, 1.18) * (p.offRole === 'creator' ? 1.12 : 1);
       break;
     case 'iso':
       skill = (p) => 0.55 * (p.handle || 68) + 0.45 * (p.mid || 70);
-      roleMul = (p) => clamp(((p.handle || 65) + 10) / 84, 0.45, 1.20);
+      roleMul = (p) => clamp(((p.handle || 65) + 10) / 84, 0.45, 1.20) * (p.offRole === 'midMaster' || p.offRole === 'creator' ? 1.18 : 1);
       break;
     case 'cut':
       skill = (p) => 0.65 * (p.ins || 68) + 0.35 * (p.spd || 72);
+      roleMul = (p) => clamp(tend(p).rim / 42, 0.55, 1.40) * (p.offRole === 'blueCenter' || p.offRole === 'slasher' ? 1.16 : 1);
       break;
     default:
       skill = (p) => 0.6 * (p.spd || 72) + 0.4 * (p.ins || 68);
@@ -204,6 +219,7 @@ export function createSession(state, homeAbbr, awayAbbr, opts = {}) {
     const ctx = ctxOf(abbr);
     const r = lineupRating(five, ctx.tactics);
     ctx.off = r.off; ctx.def = r.def; ctx.reb = r.reb; ctx.pace = r.pace;
+    ctx.spacing = Profile.computeSpacing(five);
   }
 
   function primaryHandler(five, excludeId) {
@@ -277,7 +293,8 @@ export function createSession(state, homeAbbr, awayAbbr, opts = {}) {
     const clockEnd = Math.max(0, Math.round(clockStart - dur));
     const pg = primaryHandler(five);
 
-    const tovP = TUNE.tovRate * (1 + (0.5 - off.off / 148) * 0.55);
+    const spacing = off.spacing || { rimMul: 1, tovMul: 1 };
+    const tovP = TUNE.tovRate * (1 + (0.5 - off.off / 148) * 0.55) * (spacing.tovMul || 1);
     if (RNG.chance(tovP)) {
       const handler = pickWeighted(five, (p) => (p.handle || 66) ** 1.3 * (p.usage * 30 + 1));
       const roll = RNG.next();
@@ -310,11 +327,12 @@ export function createSession(state, homeAbbr, awayAbbr, opts = {}) {
 
     const shooter = chooseShooter(off, action, five, clutch);
     const mix = TUNE.shotMix[action];
-    const threeTend = (shooter.three || 55) < 58
+    const tend = shooter.tendency || Profile.ensureProfile(shooter).tendency;
+    const threeTend = ((shooter.three || 55) < 58 || tend.three <= 7)
       ? 0.012
-      : clamp(((shooter.three || 72) - 54) / 30, 0.02, 1.30);
-    const midTend = clamp(((shooter.mid || 72) - 44) / 40, 0.22, 1.30);
-    const rimTend = clamp(((shooter.ins || 68) - 38) / 40, 0.40, 1.45);
+      : clamp(tend.three / 36, 0.04, 1.95);
+    const midTend = clamp(tend.mid / 24, 0.18, 1.85);
+    const rimTend = clamp(tend.rim / 40, 0.30, 1.85);
     const shotW = { rim: mix.rim * rimTend, mid: mix.mid * midTend, three: mix.three * threeTend };
     const shotType = pickWeighted(['rim', 'mid', 'three'], (k) => shotW[k]);
     const screener = primaryScreener(five, pg ? pg.id : null, shooter.id);
@@ -367,7 +385,8 @@ export function createSession(state, homeAbbr, awayAbbr, opts = {}) {
     const homeMul = off.isHome ? 1 + TUNE.homeAdv : 1 - TUNE.homeAdv * 0.55;
     const teamMul = (0.72 + 0.28 * (off.off / Math.max(40, def.def * 1.09))) * (off.chemMul || 1);
 
-    let pct = base * skillMul * defMul * teamMul * (1 - fatigue) * hotMul * homeMul;
+    const spacingMul = shotType === 'rim' ? (spacing.rimMul || 1) : 1;
+    let pct = base * skillMul * defMul * teamMul * spacingMul * (1 - fatigue) * hotMul * homeMul;
     pct = clamp(pct, 0.10, 0.86);
 
     const blockP = shotType === 'rim' ? 0.175 : shotType === 'mid' ? 0.026 : 0.002;

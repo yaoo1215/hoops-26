@@ -88,13 +88,16 @@ assert(fgPct >= 46 && fgPct <= 48, `FG% in 46-48% (got ${fgPct.toFixed(2)}%)`);
 assert(tpPct >= 35 && tpPct <= 37, `3P% in 35-37% (got ${tpPct.toFixed(2)}%)`);
 assert(ftPct >= 77 && ftPct <= 80, `FT% in 77-80% (got ${ftPct.toFixed(2)}%)`);
 
-// Role authenticity: blue-collar centers (three < 58) avg 3PA < 0.8; SF avg BPG > 0.35
+// Role authenticity: blue-collar centers (three < 58) avg 3PA < 0.8; stretch centers avg 3PA >= 2.0; SF avg BPG > 0.35
 const blueC = state.players.filter((p) => p.pos === 'C' && p.three < 58 && p.st && p.st.gp >= 20);
 const blueC3pa = blueC.reduce((a, p) => a + p.st.tpa / p.st.gp, 0) / Math.max(1, blueC.length);
+const stretchC = state.players.filter((p) => p.pos === 'C' && p.offRole === 'stretchBig' && p.st && p.st.gp >= 20 && (p.st.min / p.st.gp) >= 18);
+const stretchC3pa = stretchC.reduce((a, p) => a + p.st.tpa / p.st.gp, 0) / Math.max(1, stretchC.length);
 const sfs = state.players.filter((p) => p.pos === 'SF' && p.st && p.st.gp >= 20 && (p.st.min / p.st.gp) >= 18);
 const sfBpg = sfs.reduce((a, p) => a + p.st.blk / p.st.gp, 0) / Math.max(1, sfs.length);
-console.log(`  Role stats: blue-collar C (${blueC.length}) 3PA=${blueC3pa.toFixed(2)}, SF (${sfs.length}) BPG=${sfBpg.toFixed(2)}`);
+console.log(`  Role stats: blue-collar C (${blueC.length}) 3PA=${blueC3pa.toFixed(2)}, stretch C (${stretchC.length}) 3PA=${stretchC3pa.toFixed(2)}, SF (${sfs.length}) BPG=${sfBpg.toFixed(2)}`);
 assert(blueC3pa < 0.8, `Blue-collar centers (three<58) 3PA < 0.8 (got ${blueC3pa.toFixed(2)})`);
+assert(stretchC3pa >= 2.0, `Stretch centers (stretchBig) 3PA >= 2.0 (got ${stretchC3pa.toFixed(2)})`);
 assert(sfBpg > 0.35, `SF avg BPG > 0.35 (got ${sfBpg.toFixed(2)})`);
 
 // AI Ecosystem gate

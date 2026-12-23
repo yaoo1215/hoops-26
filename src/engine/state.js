@@ -5,6 +5,7 @@ import { Staff } from './staff.js';
 import { Condition } from './condition.js';
 import { Owner } from './owner.js';
 import { AILeague } from './ai-league.js';
+import { Profile } from './profile.js';
 import { buildSchedule } from './league.js';
 import { ZH } from '../data/zh.js';
 
@@ -152,6 +153,7 @@ export function createState(userTeam = 'LAL', seedNum = 20261027, gmName = '玩�
   };
 
   Condition.ensureFields(state);
+  state.players.forEach((p) => Profile.ensureProfile(p));
   state.owner = Owner.createOwnerForTeam(state, userTeam, 70);
   AILeague.evaluateLeague(state, 'opening');
   return state;
@@ -169,6 +171,7 @@ export function validateState(state) {
   state.gm = state.gm || { name: '玩家总经理', careerWins: 0, careerLosses: 0, titles: 0, seasons: 0, reputation: 65, history: [], firedFrom: [] };
   if (!state.owner) state.owner = Owner.createOwnerForTeam(state, state.userTeam, 70);
   Condition.ensureFields(state);
+  state.players.forEach((p) => Profile.ensureProfile(p));
   if (state.rngState) RNG.state = state.rngState;
   return { ok: true, state };
 }

@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { computeShotProfile } from '../src/engine/profile.js';
 
 const SRC = 'C:\\Users\\19920\\.gemini\\antigravity\\scratch\\hoops-26\\js\\data.js';
 const OUT = path.resolve('src/data/roster-2k.js');
@@ -49,6 +50,9 @@ const cleanPlayers = data.players.map((p) => {
       out[k] = clamp(raw, 45, 99);
     }
   }
+  const prof = computeShotProfile(out);
+  out.tendency = prof.tendency;
+  out.offRole = prof.offRole;
   return out;
 });
 

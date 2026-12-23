@@ -186,6 +186,11 @@ tr.click:hover td{background:#ffffff08}
 .splitcol > *{min-width:0}
 .bar{height:5px;background:#1b2433;border-radius:4px;overflow:hidden}
 .bar i{display:block;height:100%;background:linear-gradient(90deg,#2fb5ff,#37c98b)}
+.tendbar{display:flex;height:10px;border-radius:6px;overflow:hidden;background:#1b2433;gap:1px}
+.tendbar i{display:block;height:100%}
+.tendbar .t-rim{background:#ff7a45}
+.tendbar .t-mid{background:#f5c451}
+.tendbar .t-three{background:#2fb5ff}
 
 /* ---------- playoff bracket ---------- */
 .bracket{display:grid;grid-template-columns:1fr 200px 1fr;gap:16px;align-items:stretch}

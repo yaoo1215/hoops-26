@@ -4,6 +4,7 @@ import { Condition } from '../engine/condition.js';
 import { Injury } from '../engine/injury.js';
 import { Scout } from '../engine/scout.js';
 import { FA } from '../engine/fa.js';
+import { Profile } from '../engine/profile.js';
 import { rosterOf } from '../engine/core.js';
 
 const ATTR_LABELS = [
@@ -23,6 +24,9 @@ export function showPlayerModal(ctx, pid) {
   const tr = Condition.traitOf(p);
   const injTxt = Injury.label(p);
   const arch = Scout.ARCH[Scout.archetype(p)] || '全能球员';
+  Profile.ensureProfile(p);
+  const role = Profile.roleInfoOf(p);
+  const tend = p.tendency || { rim: 34, mid: 22, three: 44 };
   const g = p.st && p.st.gp ? p.st.gp : 0;
   const pg = (k) => (g ? (p.st[k] / g).toFixed(1) : '0.0');
   const fgPct = p.st && p.st.fga ? `${((p.st.fgm / p.st.fga) * 100).toFixed(1)}%` : '-';
@@ -42,6 +46,7 @@ export function showPlayerModal(ctx, pid) {
           <span>${p.age} 岁</span>
           <span>${p.team ? esc(tName(p.team)) : '自由球员'}</span>
           <span>定位：${esc(arch)}</span>
+          <span class="pill ${esc(role.pill)}" title="${esc(role.desc)}">🎯 ${esc(role.label)}</span>
           <span class="pill ${esc(tr.pill)}" title="${esc(tr.desc)}">${tr.icon} ${esc(tr.name)}</span>
           ${p.noTrade ? '<span class="pill r">交易否决权</span>' : ''}
           ${p.tradeRequest ? '<span class="pill r">申请交易</span>' : ''}
@@ -78,6 +83,21 @@ export function showPlayerModal(ctx, pid) {
           <div><span>三分%</span><b>${tpPct}</b></div>
           <div><span>罚球%</span><b>${ftPct}</b></div>
         </div>
+      </div>
+    </div>
+
+    <div class="card" style="padding:12px;margin-bottom:14px">
+      <h3>出手倾向与进攻角色（${esc(role.label)}）</h3>
+      <div class="tiny muted" style="margin-bottom:6px">${esc(role.desc)}</div>
+      <div class="tendbar">
+        <i class="t-rim" style="width:${tend.rim}%" title="篮下 ${tend.rim}%"></i>
+        <i class="t-mid" style="width:${tend.mid}%" title="中投 ${tend.mid}%"></i>
+        <i class="t-three" style="width:${tend.three}%" title="三分 ${tend.three}%"></i>
+      </div>
+      <div class="row between tiny mono" style="margin-top:5px">
+        <span style="color:#ff7a45">篮下 ${tend.rim}%</span>
+        <span style="color:#f5c451">中投 ${tend.mid}%</span>
+        <span style="color:#2fb5ff">三分 ${tend.three}%</span>
       </div>
     </div>
 

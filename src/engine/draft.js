@@ -6,6 +6,7 @@
 import { RNG, clamp } from './core.js';
 import { Picks } from '../data/picks-ledger.js';
 import { Scout } from './scout.js';
+import { computeShotProfile } from './profile.js';
 
 const FIRST = ['Jalen', 'Marcus', 'Tyrese', 'Amari', 'Cameron', 'Devin', 'Isaiah', 'Kobe', 'Malik', 'Darius', 'Elijah', 'Trey', 'Zion', 'Omar', 'Andre', 'Kyle', 'Noah', 'Luka', 'Mateo', 'Nikola', 'Dimitri', 'Yuki', 'Kwame', 'Tariq', 'Rashad', 'Cole', 'Bryce', 'Xavier', 'Jaden', 'Terrance'];
 const LAST = ['Washington', 'Bridges', 'Hayes', 'Okafor', 'Carter', 'Bennett', 'Rivers', 'Sanders', 'Petrovic', 'Ndiaye', 'Tanaka', 'Moreau', 'Silva', 'Kovac', 'Freeman', 'Dixon', 'Watson', 'Boone', 'Ellis', 'Prince', 'Holloway', 'Vasquez', 'Adebayo', 'Mensah', 'Langford', 'Sutton', 'Reyes', 'Novak', 'Barlow', 'Griffin'];
@@ -83,7 +84,44 @@ function makeProspect(season, rank, tierObj, strength) {
   const big = pos === 'C' ? 1 : pos === 'PF' ? 0.7 : 0;
   const guard = pos === 'PG' ? 1 : pos === 'SG' ? 0.8 : pos === 'SF' ? 0.4 : 0;
   const r = (v) => clamp(Math.round(v + RNG.range(-3, 3)), 45, 95);
-  const r3 = (v) => clamp(Math.round(v + RNG.range(-4, 4)), 38, 95);
+  const r3 = (v) => clamp(Math.round(v + RNG.range(-4, 4)), 36, 95);
+
+  // Explicit offensive style divergence for rookies (blue-collar vs stretch bigs, mid-range vs Moreyball)
+  let threeVal = r3(ovr + 2 - big * 26);
+  let midVal = r(ovr - 2);
+  let insVal = r(ovr - 4 + big * 10);
+  if (pos === 'C') {
+    const roll = RNG.next();
+    if (roll < 0.45) {
+      // Blue-collar rim-running center
+      threeVal = r3(40 + RNG.int(14));
+      insVal = r(ovr + 8);
+    } else if (roll < 0.75) {
+      // Stretch 5
+      threeVal = r3(76 + RNG.int(11));
+      insVal = r(ovr + 2);
+    } else {
+      // Post scorer
+      threeVal = r3(60 + RNG.int(12));
+      midVal = r(ovr + 4);
+      insVal = r(ovr + 9);
+    }
+  } else if (pos === 'PF') {
+    const roll = RNG.next();
+    if (roll < 0.30) threeVal = r3(48 + RNG.int(10));
+    else if (roll < 0.72) threeVal = r3(76 + RNG.int(11));
+  } else {
+    const roll = RNG.next();
+    if (roll < 0.25) {
+      // Mid-range master
+      midVal = r(ovr + 9);
+      threeVal = r3(ovr - 4);
+    } else if (roll < 0.55) {
+      // Moreyball 3PT sniper
+      threeVal = r3(ovr + 8);
+      midVal = r(ovr - 8);
+    }
+  }
 
   const injuryRisk = RNG.chance(0.15) ? RNG.range(0.38, 0.72) : RNG.range(0, 0.16);
   const trait = rollProspectTrait(injuryRisk >= 0.45);
@@ -92,7 +130,7 @@ function makeProspect(season, rank, tierObj, strength) {
     : trait === 'diva' ? RNG.range(0.22, 0.65)
     : RNG.range(0.38, 0.85);
 
-  return {
+  const prospect = {
     id: `d${season}-${Math.floor(RNG.next() * 1e9)}`,
     name: `${RNG.pick(FIRST)} ${RNG.pick(LAST)}`,
     team: null, pos, age: 19 + RNG.int(3), h, w: 190 + Math.round(h * 0.9) + RNG.int(20),
@@ -101,9 +139,9 @@ function makeProspect(season, rank, tierObj, strength) {
     ovr, pot, trueOvr: ovr, truePot: pot,
     trait, lateBloomer: false, gem: false, bust: false, bustType: null,
     injuryRisk, workEthic, sq: 50,
-    ins: r(ovr - 4 + big * 10),
-    mid: r(ovr - 2),
-    three: r3(ovr + 2 - big * 26),
+    ins: insVal,
+    mid: midVal,
+    three: threeVal,
     ft: r(ovr - 2),
     pass: r(ovr - 5 + guard * 8),
     handle: r(ovr - 4 + guard * 9 - big * 14),
@@ -119,6 +157,10 @@ function makeProspect(season, rank, tierObj, strength) {
     st: blankLine(), pst: blankLine(), fst: blankLine(),
     injDays: 0, morale: 75, fatigue: 0, recent: [], moraleMod: 0, rookie: true,
   };
+  const prof = computeShotProfile(prospect);
+  prospect.tendency = prof.tendency;
+  prospect.offRole = prof.offRole;
+  return prospect;
 }
 
 export function makeDraftClass(season, stateRef) {
