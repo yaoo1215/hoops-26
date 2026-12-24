@@ -3,6 +3,7 @@
 import { CAP, RNG, clamp, fmtM, marketSalary, tradeValue, pickValue, rosterOf, payrollOf } from './core.js';
 import { clearFriction } from './condition.js';
 import { pushEvent, pushInbox, pushTx } from './events.js';
+import { Picks } from '../data/picks-ledger.js';
 
 const DAY = 86400000;
 const addDays = (s, n) => new Date(new Date(`${s}T00:00:00Z`).getTime() + n * DAY).toISOString().slice(0, 10);
@@ -29,15 +30,89 @@ export function findTpe(state, team, id) {
   return t.tpe.find((x) => x.id === id && x.expires >= state.date) || null;
 }
 
+export function teamPowerScore(state, abbr, yearOffset = 0) {
+  const rs = rosterOf(abbr, state.players).sort((a, b) => b.ovr - a.ovr);
+  const w = [0.25, 0.22, 0.18, 0.15, 0.11, 0.09];
+  let rosterOvr = 72;
+  if (rs.length) {
+    let s = 0; let tw = 0;
+    for (let i = 0; i < Math.min(6, rs.length); i++) { s += rs[i].ovr * w[i]; tw += w[i]; }
+    rosterOvr = s / (tw || 1);
+  }
+  const top4 = rs.slice(0, 4);
+  const coreAge = top4.length ? top4.reduce((a, p) => a + (p.age || 26), 0) / top4.length : 26;
+  const corePot = top4.length ? top4.reduce((a, p) => a + (p.pot || p.ovr || 76), 0) / top4.length : 78;
+
+  let futureOvr = rosterOvr;
+  if (yearOffset > 0) {
+    if (coreAge >= 29) futureOvr -= (coreAge - 28.5) * 0.85 * Math.min(yearOffset, 4);
+    else if (coreAge <= 24.5 && corePot >= 84) futureOvr += 0.75 * Math.min(yearOffset, 3);
+  }
+
+  const t = state.teams[abbr];
+  const gp = t ? (t.wins + t.losses) : 0;
+  const winPct = gp > 0 ? t.wins / gp : 0.5;
+  const recordEquiv = 72 + (winPct - 0.5) * 28;
+  const recWeight = yearOffset === 0
+    ? clamp(gp / 20, 0, 0.82)
+    : yearOffset === 1
+      ? clamp(gp / 25, 0, 0.35)
+      : yearOffset === 2
+        ? clamp(gp / 35, 0, 0.12)
+        : 0;
+  return futureOvr * (1 - recWeight) + recordEquiv * recWeight;
+}
+
+export function projectPickSlot(state, pk) {
+  if (!pk) return { slot: 15, locked: false };
+  const yOff = Math.max(0, pk.year - state.season);
+
+  // If offseason lottery is already drawn for current draft year, use exact locked slot!
+  if (pk.year === state.season && state._draftOrder && state._draftOrderSeason === state.season) {
+    if (pk.round === 1) {
+      const resolved = Picks.resolve(state.season, 1, state._draftOrder);
+      const row = resolved.find((r) => r.orig === pk.orig);
+      if (row) return { slot: row.slot, displaySlot: row.slot, locked: true };
+    }
+    const idx = state._draftOrder.indexOf(pk.orig);
+    if (idx >= 0) {
+      const s = pk.round === 2 ? 31 + idx : idx + 1;
+      return { slot: s, displaySlot: s, locked: true };
+    }
+  }
+
+  // Rank all 30 teams worst -> best for the target yearOffset (worst = #1, best = #30)
+  const abbrs = Object.keys(state.teams);
+  const ranked = abbrs
+    .map((a) => ({ a, s: teamPowerScore(state, a, yOff) }))
+    .sort((x, y) => x.s - y.s);
+  const idx = ranked.findIndex((x) => x.a === pk.orig);
+  let slot1 = idx >= 0 ? idx + 1 : 15;
+
+  // For future 1st-round picks, uncertainty pulls extreme slots gradually toward the lottery middle (~13.5)
+  if (pk.round === 1 && yOff > 0) {
+    const reg = Math.min(0.55, 0.14 * yOff);
+    slot1 = clamp(slot1 * (1 - reg) + 13.5 * reg, 1, 30);
+  }
+  return {
+    slot: pk.round === 2 ? 30 + Math.round(slot1) : slot1,
+    displaySlot: pk.round === 2 ? 30 + Math.round(slot1) : Math.round(slot1),
+    locked: false,
+  };
+}
+
 export function pickAssetValue(state, pk) {
   if (!pk) return 0;
-  const t = state.teams[pk.orig];
-  const g = t ? (t.wins + t.losses) : 0;
-  const projWins = g >= 8 ? Math.round((t.wins / g) * 82) : 41;
-  const slot = pk.round === 2 ? 30 + clamp(31 - Math.round(projWins * 0.45), 1, 30) : clamp(31 - Math.round(projWins * 0.45), 1, 30);
+  const proj = projectPickSlot(state, pk);
   const yOff = Math.max(0, pk.year - state.season);
-  let v = pickValue(slot, yOff);
-  if (pk.prot && slot >= pk.prot[0] && slot <= pk.prot[1]) v *= 0.35;
+  const prot = pk.prot || Picks.protOf(pk.year, pk.round, pk.orig);
+  const protectedHeavy = !!(prot && prot[1] >= 10);
+  let v = pickValue(proj.slot, yOff, { protectedHeavy });
+  if (prot) {
+    const inside = proj.slot >= prot[0] && proj.slot <= prot[1];
+    if (inside) v *= 0.42;
+    else if (proj.slot <= prot[1] + 5) v *= 0.78;
+  }
   return v;
 }
 
@@ -470,6 +545,10 @@ export function executeTrade(state, teamA, teamB, outA, outB, opts = {}) {
     }
   }
 
+  // Invalidate cached draft board so pre-draft pick trades reflect immediately
+  state._board = null;
+  state._boardKey = null;
+
   const desc = `${teamA} 送出 ${outA.map((x) => x.name).join('、') || '无'}，得到 ${outB.map((x) => x.name).join('、') || '无'}`;
   pushTx(state, '交易', desc);
   pushEvent(state, {
@@ -600,7 +679,7 @@ export function rejectOffer(state, offerId) {
 }
 
 export const Trade = {
-  setDeadline, tradeBlocked, daysToDeadline, findTpe, pickAssetValue, assetValue,
+  setDeadline, tradeBlocked, daysToDeadline, findTpe, teamPowerScore, projectPickSlot, pickAssetValue, assetValue,
   makePlayerAsset, makePickAsset, tradeLegal, evaluateTrade, executeTrade,
   autoBalanceTrade, shopAssets, randomTradeIdea, rosterNeed, pruneOffers,
   buildOffer, pushOffer, acceptOffer, rejectOffer,

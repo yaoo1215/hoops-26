@@ -94,7 +94,7 @@ export function renderRoster(ctx, root) {
           <span>首发空间评级：<span class="pill ${esc(spacing.pill)}">${esc(spacing.label)}</span></span>
           <span class="tiny muted">空间点 ${spacing.spacers} · 非空间点 ${spacing.nonShooters} · 篮下加成 ${spacing.rimMul >= 1 ? `+${((spacing.rimMul - 1) * 100).toFixed(1)}%` : `${((spacing.rimMul - 1) * 100).toFixed(1)}%`}</span>
         </div>
-        <div class="grid" style="grid-template-columns:repeat(3,1fr);gap:10px">
+        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
           <label class="small">节奏 Pace (<b class="mono">${(t.pace || 0).toFixed(1)}</b>)
             <input type="range" min="-0.4" max="0.4" step="0.1" value="${t.pace || 0}" data-tac="pace" style="width:100%" />
           </label>
@@ -138,7 +138,7 @@ export function renderRoster(ctx, root) {
           <button class="btn sm ghost" data-preset="auto">🔄 自动轮换</button>
         </div>
       </div>
-      <div style="overflow:auto">
+      <div class="table-wrap">
         <table>
           <thead>
             <tr>

@@ -128,6 +128,7 @@ export function renderStatsStandings(ctx, root) {
         ${[['东部排名', east], ['西部排名', west]].map(([title, list]) => `
           <div class="card">
             <h3>${title}</h3>
+            <div class="table-wrap">
             <table>
               <thead><tr><th>#</th><th>球队</th><th class="num">胜</th><th class="num">负</th><th class="num">胜率</th><th class="num">净胜</th></tr></thead>
               <tbody>
@@ -143,6 +144,7 @@ export function renderStatsStandings(ctx, root) {
                 `).join('')}
               </tbody>
             </table>
+            </div>
           </div>
         `).join('')}
       </div>

@@ -30,6 +30,9 @@ const root = typeof window !== 'undefined' ? window : globalThis;
   let lastFrame = 0;
   let simTime = 0;
   let runToken = 0;
+  let frameCount = 0;
+  let cachedDom = { spLayer: null, spPoly: null, spLanes: [], ballDot: null, ballShadow: null };
+  let compactMode = false;
   let speed = 1;
   let paused = false;
   let showShots = true;
@@ -351,7 +354,12 @@ const root = typeof window !== 'undefined' ? window : globalThis;
     meta = m || { home: {}, away: {} };
     cancelAll();
     simTime = 0;
+    frameCount = 0;
     paused = false;
+    compactMode = typeof window !== 'undefined' && (
+      window.innerWidth <= 820
+      || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)
+    );
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-height:430px;display:block;margin:0 auto" preserveAspectRatio="xMidYMid meet">${courtSvg()}</svg>`;
     svg = el.querySelector('svg');
     state.pos = {};
@@ -370,6 +378,32 @@ const root = typeof window !== 'undefined' ? window : globalThis;
       <circle r="8" fill="url(#ct-ball-grad)" stroke="#3d1b02" stroke-width="1.2"/>
       <path d="M -7 0 Q 0 -3 7 0 M 0 -7.5 Q 2.5 0 0 7.5" fill="none" stroke="#3d1b02" stroke-width="0.9" stroke-opacity="0.72"/>`;
     el.querySelector('#ct-ball').appendChild(bg);
+
+    // Pre-allocate reusable SVG spacing polygon & 4 passing lane lines (0 innerHTML GC churn per frame!)
+    const spLayer = svg.querySelector('#ct-spacing');
+    const spPoly = document.createElementNS(NS, 'polygon');
+    spPoly.setAttribute('fill-opacity', '0.06');
+    spPoly.setAttribute('stroke-opacity', '0.24');
+    spPoly.setAttribute('stroke-width', '1.4');
+    spPoly.setAttribute('visibility', 'hidden');
+    spLayer.appendChild(spPoly);
+    const spLanes = [];
+    for (let i = 0; i < 4; i++) {
+      const ln = document.createElementNS(NS, 'line');
+      ln.setAttribute('stroke-opacity', '0.22');
+      ln.setAttribute('stroke-width', '1.3');
+      ln.setAttribute('stroke-dasharray', '4 5');
+      ln.setAttribute('visibility', 'hidden');
+      spLayer.appendChild(ln);
+      spLanes.push(ln);
+    }
+    cachedDom = {
+      spLayer,
+      spPoly,
+      spLanes,
+      ballDot: bg,
+      ballShadow: svg.querySelector('#ct-ball-shadow'),
+    };
 
     if (raf) cancelAnimationFrame(raf);
     lastFrame = performance.now();
@@ -459,9 +493,13 @@ const root = typeof window !== 'undefined' ? window : globalThis;
       <circle class="ct-ring-spacer" r="17" fill="none" stroke="#2fb5ff" stroke-width="1.3" stroke-dasharray="3 3" opacity="${isSpacer ? '0.45' : '0'}"/>
       <circle class="ct-ring-hot" r="20.5" fill="none" stroke="#ff6b35" stroke-width="2" stroke-dasharray="4 3" opacity="0"/>
       <circle class="ct-ring-ball" r="19" fill="none" stroke="#ffd27a" stroke-width="2.4" opacity="0"/>
-      <circle class="ct-body" r="13.5" fill="${pal.fill}" stroke="${pal.stroke}" stroke-width="${pal.stroke === '#ffffff' ? '2' : '2.6'}" stroke-opacity="0.95" filter="url(#ct-shadow)"/>
+      <circle class="ct-body" r="13.5" fill="${pal.fill}" stroke="${pal.stroke}" stroke-width="${pal.stroke === '#ffffff' ? '2' : '2.6'}" stroke-opacity="0.95"${compactMode ? '' : ' filter="url(#ct-shadow)"'}/>
       <text text-anchor="middle" y="4" font-size="10" font-weight="800" fill="${pal.text}">${num}</text>
       ${label ? `<text class="ct-lbl" text-anchor="middle" y="25" font-size="9.5" font-weight="700" fill="#dce7f7" stroke="#080c12" stroke-width="2.6" paint-order="stroke">${label}</text>` : ''}`;
+    g._dir = g.querySelector('.ct-dir');
+    g._spRing = g.querySelector('.ct-ring-spacer');
+    g._ballRing = g.querySelector('.ct-ring-ball');
+    g._hotRing = g.querySelector('.ct-ring-hot');
     el.querySelector('#ct-players').appendChild(g);
     return g;
   }
@@ -887,7 +925,8 @@ const root = typeof window !== 'undefined' ? window : globalThis;
       }
     }
 
-    // 4) Render players + FC-style directional facing cones + rings
+    // 4) Render players + FC-style directional facing cones + rings (using cached DOM refs, 0 querySelector!)
+    frameCount++;
     for (const id of ids) {
       const p = state.pos[id];
       if (!p.node) continue;
@@ -897,7 +936,7 @@ const root = typeof window !== 'undefined' ? window : globalThis;
       const bob = moving ? 0 : Math.cos(simTime * 2.0 + p.ph * 1.3) * 1.2;
       p.node.setAttribute('transform', `translate(${(p.x + wob).toFixed(1)},${(p.y + bob).toFixed(1)})`);
 
-      const dirEl = p.node.querySelector('.ct-dir');
+      const dirEl = p.node._dir;
       if (dirEl) {
         let ang;
         if (moving) ang = Math.atan2(p.vy, p.vx);
@@ -906,7 +945,7 @@ const root = typeof window !== 'undefined' ? window : globalThis;
         dirEl.setAttribute('transform', `rotate(${(ang * 180 / Math.PI).toFixed(1)})`);
       }
 
-      const spRing = p.node.querySelector('.ct-ring-spacer');
+      const spRing = p.node._spRing;
       if (spRing) {
         const metaP = state.pmap[id] || {};
         const isSp = (metaP.three || 0) >= 76 && ((metaP.tendency && metaP.tendency.three >= 24) || metaP.offRole === 'stretchBig');
@@ -914,9 +953,9 @@ const root = typeof window !== 'undefined' ? window : globalThis;
       }
 
       const hasBall = state.ball.holder === id;
-      const br = p.node.querySelector('.ct-ring-ball');
+      const br = p.node._ballRing;
       if (br) br.setAttribute('opacity', hasBall ? (0.68 + 0.28 * Math.sin(simTime * 7)).toFixed(2) : '0');
-      const hr = p.node.querySelector('.ct-ring-hot');
+      const hr = p.node._hotRing;
       if (hr) {
         const isHot = (state.hot[id] || 0) >= 2;
         hr.setAttribute('opacity', isHot ? (0.62 + 0.28 * Math.sin(simTime * 5)).toFixed(2) : '0');
@@ -924,11 +963,12 @@ const root = typeof window !== 'undefined' ? window : globalThis;
       }
     }
 
-    // 4b) FC-style live tactical spacing web & passing lanes
-    const spLayer = svg && svg.querySelector('#ct-spacing');
-    if (spLayer) {
+    // 4b) FC-style live tactical spacing web & passing lanes (reused SVG nodes, updated every 2nd frame)
+    const { spPoly, spLanes } = cachedDom;
+    if (spPoly && (frameCount % 2 === 0)) {
       if (!showTactics || state.defMode === 'tip' || state.defMode === 'ft') {
-        if (spLayer.childNodes.length) spLayer.innerHTML = '';
+        spPoly.setAttribute('visibility', 'hidden');
+        for (let i = 0; i < spLanes.length; i++) spLanes[i].setAttribute('visibility', 'hidden');
       } else {
         const offIds = playersOn(state.off);
         const pts = offIds.map((id) => state.pos[id]).filter(Boolean);
@@ -938,22 +978,35 @@ const root = typeof window !== 'undefined' ? window : globalThis;
           const ordered = pts.slice().sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
           const polyPts = ordered.map((q) => `${q.x.toFixed(0)},${q.y.toFixed(0)}`).join(' ');
           const offCol = state.off === 'home' ? matchPalette.home.fill : matchPalette.away.fill;
-          let lanes = '';
+          spPoly.setAttribute('points', polyPts);
+          spPoly.setAttribute('fill', offCol);
+          spPoly.setAttribute('stroke', offCol);
+          spPoly.setAttribute('visibility', 'visible');
+
           const holder = state.ball.holder && state.pos[state.ball.holder];
+          let li = 0;
           if (holder && holder.side === state.off) {
+            const hx0 = holder.x.toFixed(0);
+            const hy0 = holder.y.toFixed(0);
             for (const q of pts) {
-              if (q === holder) continue;
-              lanes += `<line x1="${holder.x.toFixed(0)}" y1="${holder.y.toFixed(0)}" x2="${q.x.toFixed(0)}" y2="${q.y.toFixed(0)}" stroke="${offCol}" stroke-opacity="0.22" stroke-width="1.3" stroke-dasharray="4 5"/>`;
+              if (q === holder || li >= spLanes.length) continue;
+              const ln = spLanes[li++];
+              ln.setAttribute('x1', hx0);
+              ln.setAttribute('y1', hy0);
+              ln.setAttribute('x2', q.x.toFixed(0));
+              ln.setAttribute('y2', q.y.toFixed(0));
+              ln.setAttribute('stroke', offCol);
+              ln.setAttribute('visibility', 'visible');
             }
           }
-          spLayer.innerHTML = `<polygon points="${polyPts}" fill="${offCol}" fill-opacity="0.06" stroke="${offCol}" stroke-opacity="0.24" stroke-width="1.4"/>${lanes}`;
+          for (; li < spLanes.length; li++) spLanes[li].setAttribute('visibility', 'hidden');
         }
       }
     }
 
-    // 5) Render ball + altitude shadow
-    const dot = svg && svg.querySelector('#ct-ball-dot');
-    const sh = svg && svg.querySelector('#ct-ball-shadow');
+    // 5) Render ball + altitude shadow (cached DOM refs)
+    const dot = cachedDom.ballDot;
+    const sh = cachedDom.ballShadow;
     if (dot) {
       let dribbleZ = 0;
       if (state.ball.holder && state.pos[state.ball.holder]) {

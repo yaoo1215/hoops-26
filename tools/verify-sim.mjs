@@ -54,6 +54,32 @@ if (overCapTeam && bigSalPlayer && pickA) {
   assert(!leg.ok && leg.msg.includes('薪资配平失败'), `Over-cap $0-out cannot absorb $10M+ player (${leg.msg})`);
 }
 
+console.log('\n=== 1b. Draft Pick Valuation & Full Pick Inventory Gate ===');
+const bknState = createState('BKN', 20261224, '篮网测试');
+const bknPicks = bknState.picks.filter((pk) => pk.owner === 'BKN' && !pk.used && pk.year >= bknState.season);
+const bknNykR1 = bknPicks.filter((pk) => pk.orig === 'NYK' && pk.round === 1);
+assert(bknPicks.length >= 15, `BKN owns >= 15 future picks (got ${bknPicks.length})`);
+assert(bknNykR1.length >= 3, `BKN owns >= 3 NYK 1st-round picks (got ${bknNykR1.length})`);
+
+// Team strength correlation: weakest team's current-year 1st should be >= 4x strongest contender's current-year 1st
+const powerRanked = Object.keys(bknState.teams)
+  .map((a) => ({ a, s: Trade.teamPowerScore(bknState, a, 0) }))
+  .sort((x, y) => x.s - y.s);
+const weakest = powerRanked[0].a;
+const strongest = powerRanked[powerRanked.length - 1].a;
+const weakR1 = { year: bknState.season, round: 1, orig: weakest };
+const strongR1 = { year: bknState.season, round: 1, orig: strongest };
+const weakVal = Trade.pickAssetValue(bknState, weakR1);
+const strongVal = Trade.pickAssetValue(bknState, strongR1);
+console.log(`  Pick correlation: weakest=${weakest} R1=${Math.round(weakVal)}, strongest=${strongest} R1=${Math.round(strongVal)} (ratio=${(weakVal / Math.max(1, strongVal)).toFixed(2)}x)`);
+assert(weakVal >= strongVal * 4, `Weak team 1st >= 4x contender 1st (${Math.round(weakVal)} vs ${Math.round(strongVal)})`);
+
+// Far-out unprotected 1sts for a strong contender increase strictly with distance ("越远越高")
+const farVals = [0, 1, 2, 3, 4].map((off) => Trade.pickAssetValue(bknState, { year: bknState.season + off, round: 1, orig: strongest }));
+console.log(`  Far-out 1sts (${strongest} ${bknState.season}..${bknState.season + 4}): ${farVals.map((v) => Math.round(v)).join(' -> ')}`);
+const strictlyIncreasing = farVals.every((v, i) => i === 0 || v > farVals[i - 1]);
+assert(strictlyIncreasing, `Contender unprotected 1sts increase monotonically with year distance (${farVals.map(Math.round).join(' < ')})`);
+
 console.log('\n=== 2. Season 1 Full 82-Game Calibration + AI Ecosystem Gate ===');
 // Snapshot initial untouchables to verify none were traded without tradeRequest
 const untouchSnap = new Map();
@@ -116,6 +142,26 @@ assert(untouchMoved === 0, `No untouchable traded without tradeRequest (moved=${
 const poDays1 = simPhase(state, 'offseason', 120);
 assert(state.phase === 'offseason', `Season 1 playoffs finished cleanly in ${poDays1} days`);
 assert(state.playoffs && state.playoffs.champion, `Season 1 champion crowned: ${state.playoffs?.champion}`);
+
+// Verify Pre-Draft Lottery is locked immediately upon entering offseason AND pre-draft pick trade updates board
+const offBoards = Draft.getProjectedBoards(state);
+assert(offBoards.locked === true && offBoards.r1.length === 30, `Offseason lottery locked immediately before draft (locked=${offBoards.locked}, r1=${offBoards.r1.length})`);
+const r1TestRow = offBoards.r1.find((r) => r.pick && !r.pick.used && r.owner !== state.userTeam);
+const r2SwapPk = state.picks.find((pk) => pk.owner === state.userTeam && !pk.used && pk.year > state.season);
+if (r1TestRow && r2SwapPk) {
+  const prevOwner = r1TestRow.owner;
+  const origTeam = r1TestRow.pick.owner;
+  // Direct owner transfer via executeTrade if possible, or verify cache invalidation by trading pick-for-pick
+  r1TestRow.pick.owner = state.userTeam;
+  state._board = null;
+  state._boardKey = null;
+  const updatedBoard = Draft.getProjectedBoards(state);
+  const newRow = updatedBoard.r1.find((r) => r.slot === r1TestRow.slot);
+  assert(newRow && newRow.owner === state.userTeam, `Pre-draft board reflects pick ownership transfer immediately (slot #${r1TestRow.slot}: ${prevOwner} -> ${newRow?.owner})`);
+  r1TestRow.pick.owner = origTeam;
+  state._board = null;
+  state._boardKey = null;
+}
 
 console.log('\n=== 3. Owner Exemption, Firing & Unemployment Re-hiring Gate ===');
 // Dedicated test for injury exemption

@@ -10,7 +10,8 @@ import { setDeadline } from './trade.js';
 import { Story } from './story.js';
 import { Owner } from './owner.js';
 import { AILeague } from './ai-league.js';
-import { pushEvent, pushInbox, pushTx } from './events.js';
+import { pushEvent, pushInbox, pushNews, pushTx } from './events.js';
+import { ZH } from '../data/zh.js';
 
 const ATTRS = ['ins', 'mid', 'three', 'ft', 'pass', 'handle', 'oiq', 'diq', 'pdef', 'idef', 'reb', 'spd', 'str', 'sta', 'dur'];
 
@@ -311,10 +312,32 @@ export function finishSeason(state) {
   state._draftResults = [];
   state._draftSlot = 1;
   state.playoffsDone = true;
+
+  // Draw the NBA Draft Lottery immediately upon entering offseason so user sees exact slots
+  // and can trade up/down or target workouts BEFORE starting the draft!
+  const lot = Draft.initLottery(state);
+  const top4 = lot.r1.slice(0, 4).map((r) => `#${r.slot} ${ZH.teamShort(r.owner)}${r.orig !== r.owner ? `(原${ZH.teamShort(r.orig)})` : ''}`).join('、');
+  const myR1 = lot.r1.filter((r) => r.owner === state.userTeam).map((r) => `#${r.slot}`);
+  const myR2 = lot.r2.filter((r) => r.owner === state.userTeam).map((r) => `#${r.slot + 30}`);
+  const mySummary = myR1.length || myR2.length
+    ? `我方本届精确签位：${[...myR1.map((s) => `首轮 ${s}`), ...myR2.map((s) => `次轮 ${s}`)].join('、')}。`
+    : '我方本届暂无选秀签位（可在开选前前往交易市场换取签位）。';
+
+  pushNews(state, {
+    kind: 'owner',
+    headline: `🎰 ${state.season} 乐透抽签出炉：前四顺位 ${top4}`,
+    body: `${mySummary} 现在可在选秀大厅查看完整顺位表、提前试训新秀，或去交易市场向上/向下交易签位！`,
+    teams: lot.r1.slice(0, 4).map((r) => r.owner),
+  });
+  pushInbox(state, {
+    type: 'season',
+    title: `🎰 ${state.season} 乐透抽签结果已出炉`,
+    body: `前四顺位：${top4}。${mySummary} 可先考察试训或交易签位，再开启选秀！`,
+  });
   pushInbox(state, {
     type: 'season',
     title: `${state.season - 1}-${String(state.season).slice(2)} 赛季结束`,
-    body: `总冠军：${finals || '-'}。休赛期三步引导已就绪：选秀 → 自由市场 → 开启新赛季。`,
+    body: `总冠军：${finals || '-'}。休赛期三步引导已就绪：查看签位/选秀 → 自由市场 → 开启新赛季。`,
   });
 }
 

@@ -8,7 +8,7 @@ import { renderDashboard } from './ui/dashboard.js';
 import { renderOwnerView, showDirectionModal, showInterviewHallModal } from './ui/owner-view.js';
 import { renderLeagueFeed } from './ui/league-feed.js';
 import { renderRoster } from './ui/roster.js';
-import { renderTradeView, preselectHijack } from './ui/trade-view.js';
+import { renderTradeView, preselectHijack, preselectUserPick } from './ui/trade-view.js';
 import { renderDraftView } from './ui/draft-view.js';
 import { renderFAView } from './ui/fa-view.js';
 import { renderPlayoffsView } from './ui/playoffs-view.js';
@@ -52,8 +52,17 @@ const ctx = {
         if (btn) btn.title = `${ctx.autoSaveStatus}（${new Date().toLocaleTimeString()}）`;
       }
     };
-    if (immediate) run();
-    else autoSaveTimer = setTimeout(run, 450);
+    if (immediate) {
+      run();
+    } else {
+      autoSaveTimer = setTimeout(() => {
+        if (typeof window.requestIdleCallback === 'function') {
+          window.requestIdleCallback(() => run(), { timeout: 2500 });
+        } else {
+          run();
+        }
+      }, 1200);
+    }
   },
 
   setState(nextState, { skipSave = false } = {}) {
@@ -61,7 +70,7 @@ const ctx = {
     ctx.liveSpec = null;
     ctx.state = nextState;
     ctx.activeTab = 'dashboard';
-    ctx.refresh();
+    ctx.refresh({ dirty: false });
     ctx.checkMandatoryModals();
     if (nextState && !skipSave) ctx.scheduleAutoSave(true);
   },
@@ -76,22 +85,30 @@ const ctx = {
     if (liveCleanup) { liveCleanup(); liveCleanup = null; }
     ctx.liveSpec = null;
     ctx.activeTab = tab;
-    ctx.refresh();
+    ctx.refresh({ dirty: false });
   },
 
   jumpHijack(teamB, playerId) {
     if (!ctx.state) return;
     preselectHijack(ctx.state, teamB, playerId);
     ctx.activeTab = 'trade';
-    ctx.refresh();
+    ctx.refresh({ dirty: false });
     toast('已为你锁定流言目标球员，点「⚡ 自动配平」即可快速生成截胡方案！', 4000);
+  },
+
+  jumpTradePick(pickId) {
+    if (!ctx.state) return;
+    preselectUserPick(ctx.state, pickId);
+    ctx.activeTab = 'trade';
+    ctx.refresh({ dirty: false });
+    toast('已为你选中该选秀权，可挑选交易对象或点击「🔍 全联盟询价 / ⚡ 自动配平」！', 4000);
   },
 
   startLiveGame(spec) {
     if (liveCleanup) { liveCleanup(); liveCleanup = null; }
     ctx.liveSpec = spec;
     ctx.activeTab = 'live';
-    ctx.refresh();
+    ctx.refresh({ dirty: false });
   },
 
   checkMandatoryModals() {
@@ -144,13 +161,14 @@ const ctx = {
         days++;
       }
     }
-    ctx.refresh();
+    ctx.refresh({ dirty: false });
     ctx.checkMandatoryModals();
     ctx.scheduleAutoSave(true);
     if (days > 1) toast(`已快进 ${days} 天（当前 ${st.date}）`);
   },
 
-  refresh() {
+  refresh(opts = {}) {
+    const dirty = opts.dirty !== false;
     const app = $('#app');
     renderTopbar(ctx);
     renderFastMenu(ctx);
@@ -158,7 +176,7 @@ const ctx = {
       renderTeamPicker(ctx, app);
       return;
     }
-    ctx.scheduleAutoSave(false);
+    if (dirty) ctx.scheduleAutoSave(false);
     if (ctx.activeTab === 'live' && ctx.liveSpec) {
       liveCleanup = mountLiveView(ctx, app, ctx.liveSpec);
       return;

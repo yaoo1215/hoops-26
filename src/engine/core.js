@@ -114,11 +114,24 @@ export function tradeValue(p) {
   return Math.max(20, v);
 }
 
-// Draft pick value by slot (1..60): #1 ~ 9060, #10 ~ 4180, #20 ~ 1790, #30 ~ 780, #45 ~ 256.
-export function pickValue(slot, yearOffset = 0) {
+// Draft pick value by slot (1..60):
+// - Round 1: steep lottery curve (#1 ~ 9660, #5 ~ 6345, #14 ~ 2547, #28 ~ 760)
+//   plus far-out unprotected 1st-round premium ("越远越高" — future volatility & aging upside).
+// - Round 2: realistic modest value (150-490).
+export function pickValue(slot, yearOffset = 0, opts = {}) {
   const s = clamp(slot, 1, 60);
-  const raw = 9000 * Math.exp(-(s - 1) / 11.5) + 60;
-  return raw * (yearOffset <= 0 ? 1 : 1 / (1 + 0.22 * yearOffset));
+  const y = Math.max(0, yearOffset || 0);
+  if (s <= 30) {
+    const raw = 9400 * Math.exp(-(s - 1) / 9.2) + 260;
+    const farMul = y <= 0
+      ? 1
+      : opts.protectedHeavy
+        ? 1 + 0.03 * Math.min(y, 5)
+        : 1 + 0.095 * Math.min(y, 5);
+    return raw * farMul;
+  }
+  const raw2 = 420 * Math.exp(-(s - 31) / 18) + 70;
+  return raw2 / (1 + 0.04 * Math.min(y, 5));
 }
 
 // ---------- roster helpers ----------

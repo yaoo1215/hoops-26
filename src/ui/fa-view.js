@@ -66,7 +66,7 @@ export function renderFAView(ctx, root) {
           ).join('')}
         </div>
       </h3>
-      <div style="max-height:540px;overflow:auto">
+      <div class="table-wrap" style="max-height:540px;overflow:auto">
         <table>
           <thead>
             <tr><th>球员</th><th>位置</th><th class="num">年龄</th><th class="num">能力/潜</th><th class="num">心理要价</th><th>标签</th><th>操作</th></tr>

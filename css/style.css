@@ -6,9 +6,10 @@
   --sans:'Inter','Segoe UI',system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;
 }
 *{box-sizing:border-box}
-html,body{margin:0;height:100%}
+html,body{margin:0;height:100%;overflow-x:hidden}
 body{background:radial-gradient(1200px 600px at 20% -10%,#17263d55,#0b0f17 60%),var(--bg);color:var(--fg);font-family:var(--sans);font-size:14px;-webkit-font-smoothing:antialiased}
 a{color:inherit}
+button,a,.chip,.tcard,.dircard,.msg,tr.click{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 button{font-family:inherit}
 
 /* ---------- top bar ---------- */
@@ -180,7 +181,9 @@ tr.click:hover td{background:#ffffff08}
 .chip{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#ffffff07;border:1px solid #ffffff12;border-radius:9px;padding:7px 9px;font-size:12px;cursor:pointer}
 .chip:hover{background:#ffffff12}
 .chip.on{border-color:var(--accent);background:#ff6b3518}
-.scroll{max-height:380px;overflow:auto}
+.scroll{max-height:380px;overflow:auto;-webkit-overflow-scrolling:touch}
+.trade-list-scroll{max-height:520px}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .big{font-size:32px;font-weight:800;font-family:var(--mono);letter-spacing:-1px}
 .splitcol{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .splitcol > *{min-width:0}
@@ -217,4 +220,64 @@ tr.click:hover td{background:#ffffff08}
 @media(max-width:1050px){
   .hero,.gamewrap,.splitcol,.dirgrid,.stepbar,.bracket{grid-template-columns:1fr}
   .bfinals{justify-content:flex-start}
+}
+@media(max-width:720px){
+  body{background:var(--bg);font-size:13.5px}
+  .trow{padding:6px 10px;gap:6px}
+  .brand{font-size:15px}
+  .brand em{display:none}
+  .spacer{display:none}
+  .teamchip,.ownerchip{padding:4px 9px 4px 6px;gap:6px;max-width:100%}
+  .teamchip img{width:20px;height:20px}
+  .teamchip b,.ownerchip b{font-size:12px}
+  .teamchip .rec,.ownerchip .rec{font-size:11px}
+  .datebox{margin-left:auto}
+  .datebox b{font-size:12.5px}
+  .datebox span{font-size:10px}
+  kbd{display:none}
+  .btn{padding:7px 11px;min-height:34px}
+  .btn.sm{padding:5px 9px;min-height:30px}
+  nav{padding:0 6px;gap:0;-webkit-overflow-scrolling:touch}
+  nav button{padding:10px 10px;font-size:12.5px}
+  main{padding:10px 10px 48px}
+  .card{padding:12px;border-radius:12px;contain:layout style}
+  .card h3{flex-wrap:wrap;font-size:12px;margin-bottom:10px}
+  .nextgame{padding:14px}
+  .nextgame img{width:44px;height:44px}
+  .nextgame h2{font-size:17px}
+  .statline{gap:12px;margin-top:10px}
+  .statline b{font-size:14.5px}
+  .sel,input.inp{font-size:16px;padding:7px 10px;max-width:100%}
+  .trade-list-scroll{max-height:360px}
+  .chip{padding:8px 9px}
+  .slotcard{padding:9px 10px}
+  .hud{padding:8px 10px;gap:6px}
+  .hud .sc{font-size:18px}
+  .hud .q{font-size:11px}
+  .court{padding:6px;border-radius:11px}
+  .pbp{max-height:280px;-webkit-overflow-scrolling:touch}
+  /* Disable heavy blur backdrop on mobile GPUs for instant modal open/close */
+  .modal{padding:8px;backdrop-filter:none;background:rgba(3,6,11,.90)}
+  .modal .box{padding:38px 14px 16px;max-height:92vh;border-radius:12px;-webkit-overflow-scrolling:touch}
+  .toast{left:10px;right:10px;bottom:12px;max-width:none;font-size:12.5px}
+  .teamgrid{grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px}
+  .tcard{padding:10px}
+  .tcard img{width:30px;height:30px}
+  /* Sticky first column inside horizontally scrollable tables */
+  .table-wrap table th,.table-wrap table td{white-space:nowrap}
+  .table-wrap table th:first-child,.table-wrap table td:first-child{
+    position:sticky;left:0;background:var(--bg2);z-index:2;
+    box-shadow:2px 0 6px rgba(0,0,0,.35);
+  }
+  .table-wrap table th:first-child{z-index:3}
+  .rounds{overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:6px}
+  .round{min-width:140px}
+  .fastmenu{right:0;min-width:185px}
+}
+@media(max-width:480px){
+  .trow{gap:5px}
+  #btnSave,#btnMenu{padding:5px 8px;font-size:11.5px}
+  .advgroup #advance{padding:6px 10px;font-size:12px}
+  .advgroup .advmore{padding:6px 7px}
+  .big{font-size:24px}
 }

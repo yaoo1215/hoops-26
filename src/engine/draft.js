@@ -351,6 +351,64 @@ export function draftBoard(state, order, round) {
   });
 }
 
+export function initLottery(state) {
+  if (state._draftOrder && state._draftOrderSeason === state.season) {
+    return {
+      order: state._draftOrder,
+      r1: draftBoard(state, state._draftOrder, 1),
+      r2: draftBoard(state, state._draftOrder, 2),
+      locked: true,
+    };
+  }
+  const order = draftOrder(state);
+  state._draftOrder = order;
+  state._draftOrderSeason = state.season;
+  state._draftResults = [];
+  state._draftSlot = 1;
+  state._draftPosTaken = {};
+  state._board = null;
+  state._boardKey = null;
+  return {
+    order,
+    r1: draftBoard(state, order, 1),
+    r2: draftBoard(state, order, 2),
+    locked: true,
+  };
+}
+
+export function getProjectedBoards(state) {
+  if (state._draftOrder && state._draftOrderSeason === state.season) {
+    return {
+      locked: true,
+      order: state._draftOrder,
+      r1: draftBoard(state, state._draftOrder, 1),
+      r2: draftBoard(state, state._draftOrder, 2),
+    };
+  }
+  // Live projection during regular season / playoffs (worst record or weakest roster first)
+  const stand = standingsList(state);
+  const anyGames = stand.some((t) => t.gp >= 3);
+  let worstFirst;
+  if (anyGames) {
+    worstFirst = stand.slice().reverse().map((t) => t.abbr);
+  } else {
+    worstFirst = Object.keys(state.teams)
+      .map((abbr) => {
+        const rs = state.players.filter((p) => p.team === abbr && !p.retired).sort((a, b) => b.ovr - a.ovr).slice(0, 6);
+        const avg = rs.length ? rs.reduce((a, p) => a + p.ovr, 0) / rs.length : 72;
+        return { abbr, avg };
+      })
+      .sort((a, b) => a.avg - b.avg)
+      .map((x) => x.abbr);
+  }
+  return {
+    locked: false,
+    order: worstFirst,
+    r1: draftBoard(state, worstFirst, 1),
+    r2: draftBoard(state, worstFirst, 2),
+  };
+}
+
 export function draftSlot(state, order, slotNo) {
   const round = slotNo <= 30 ? 1 : 2;
   const idx = (slotNo - 1) % 30;
@@ -454,5 +512,5 @@ export function runDraft(state, autoAll = false) {
 
 export const Draft = {
   DRAFT_TIERS, makeDraftClass, revealDrafted, draftOrder, draftBoard, draftSlot,
-  pickDraftProspect, runDraft,
+  initLottery, getProjectedBoards, pickDraftProspect, runDraft,
 };
