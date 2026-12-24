@@ -31,6 +31,7 @@ export function renderDraftView(ctx, root) {
             <span class="pill ${esc(meta.pill)}">${esc(meta.label)}</span>
             <span class="pill b">球探眼光 ${scoutEye}</span>
             <span class="pill">剩余试训名额 ${leftWorkouts} / ${Scout.WORKOUT_CAP}</span>
+            <button class="btn sm ghost" data-go-staff="1">更换球探 →</button>
           </div>
           <div class="small muted" style="margin-top:4px">${esc(meta.desc)}</div>
         </div>
@@ -126,6 +127,7 @@ export function renderDraftView(ctx, root) {
   `;
 
   root.onclick = (e) => {
+    if (e.target.closest('[data-go-staff]')) { ctx.goTab('staff'); return; }
     const pEl = e.target.closest('[data-open-p]');
     if (pEl) { showPlayerModal(ctx, pEl.dataset.openP); return; }
 

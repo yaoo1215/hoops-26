@@ -7,6 +7,114 @@ import { showSeasonReviewModal } from './review-modal.js';
 
 let subTab = 'standings';
 
+export function renderStaffView(ctx, root) {
+  const { state, refresh } = ctx;
+  const uid = state.userTeam;
+  const team = state.teams[uid];
+  const market = Staff.staffMarket(state);
+  const coaches = market.filter((m) => m.role === 'coach').sort((a, b) => b.ovr - a.ovr);
+  const scouts = market.filter((m) => m.role === 'scout').sort((a, b) => b.ovr - a.ovr);
+
+  const renderCurrent = (role, title) => {
+    const m = team[role];
+    const sys = role === 'coach' && m ? Staff.SYSTEMS[m.system] : null;
+    const detectPct = role === 'scout' && m ? Math.round(Math.min(88, Math.max(35, 38 + (m.eye - 58) * 1.25))) : 0;
+    return `
+      <div class="card" style="background:#0d1421">
+        <div class="row between wrap" style="margin-bottom:8px">
+          <div>
+            <div class="tiny muted">${title}</div>
+            ${m ? `<div style="font-size:17px;font-weight:800">${esc(m.name)} ${ovrSpan(m.ovr)} ${sys ? `<span class="pill b">${esc(sys.name)}</span>` : ''}</div>` : '<div style="font-size:16px;color:var(--loss);font-weight:700">当前空缺（请在下方市场聘请）</div>'}
+          </div>
+          ${m ? `<div class="row"><button class="btn sm ok" data-renew="${role}">续约</button><button class="btn sm danger" data-release="${role}">解约</button></div>` : ''}
+        </div>
+        ${m ? `
+          <div class="small muted">合同：<b class="mono">${fmtM(m.salary)}</b> × <b>${m.years}</b> 年</div>
+          ${role === 'coach' ? `
+            <div class="row wrap small mono" style="margin-top:6px;gap:14px">
+              <span>进攻 <b>${m.off}</b></span><span>防守 <b>${m.def}</b></span><span>培养 <b>${m.dev}</b></span><span>轮换 <b>${m.rot}</b></span>
+            </div>
+            ${sys ? `<div class="tiny" style="margin-top:6px;color:#8be2b8">✅ 优势：${esc(sys.good)}</div><div class="tiny muted" style="margin-top:2px">⚠️ 短板：${esc(sys.bad)}</div>` : ''}
+          ` : `
+            <div class="small" style="margin-top:6px">看人眼光：<b class="mono">${m.eye}</b> · 选秀试训看破率约 <b class="mono" style="color:var(--accent2)">${detectPct}%</b></div>
+          `}
+        ` : '<div class="tiny muted">解约现有职员后，即可在下方自由市场随时签下更强的主教练或球探。</div>'}
+      </div>
+    `;
+  };
+
+  root.innerHTML = `
+    <div class="card" style="margin-bottom:14px">
+      <div class="row between wrap">
+        <div>
+          <h2 style="margin:0">制服组管理 · 雇佣主教练与首席球探</h2>
+          <div class="small muted">主教练决定球队战术体系与攻防/成长加成；球探眼光直接决定新秀报告误差与试训看破水货/遗珠概率。</div>
+        </div>
+        <button class="btn info sm" data-refresh-staff="1">🔄 刷新职员市场</button>
+      </div>
+    </div>
+
+    <div class="splitcol" style="margin-bottom:14px">
+      ${renderCurrent('coach', '现任主教练')}
+      ${renderCurrent('scout', '现任首席球探')}
+    </div>
+
+    <div class="splitcol">
+      <div class="card">
+        <h3>主教练自由市场（${coaches.length} 人）</h3>
+        <div class="feedlist">
+          ${coaches.map((m) => {
+            const sys = Staff.SYSTEMS[m.system];
+            return `
+              <div class="slotcard" style="align-items:flex-start">
+                <div style="flex:1;min-width:0">
+                  <div class="row wrap" style="gap:6px">
+                    <b>${esc(m.name)}</b> ${ovrSpan(m.ovr)}
+                    ${sys ? `<span class="pill b">${esc(sys.name)} · ${esc(sys.short)}</span>` : ''}
+                  </div>
+                  <div class="tiny mono muted" style="margin-top:4px">进攻 ${m.off} · 防守 ${m.def} · 培养 ${m.dev} · 轮换 ${m.rot} · 要价 ${fmtM(m.ask)}/年</div>
+                  ${sys ? `<div class="tiny muted" style="margin-top:3px">${esc(sys.good)}</div>` : ''}
+                </div>
+                <button class="btn sm primary" data-hire="${esc(m.id)}" ${team.coach ? 'title="请先与现任主教练解约"' : ''}>聘请</button>
+              </div>
+            `;
+          }).join('') || '<div class="empty small">市场暂无待业教练，点右上角刷新。</div>'}
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>首席球探自由市场（${scouts.length} 人）</h3>
+        <div class="feedlist">
+          ${scouts.map((m) => {
+            const detectPct = Math.round(Math.min(88, Math.max(35, 38 + (m.eye - 58) * 1.25)));
+            return `
+              <div class="slotcard">
+                <div style="flex:1;min-width:0">
+                  <div class="row wrap" style="gap:6px">
+                    <b>${esc(m.name)}</b> ${ovrSpan(m.ovr)} <span class="pill g">看破率 ~${detectPct}%</span>
+                  </div>
+                  <div class="tiny mono muted" style="margin-top:4px">看人眼光 ${m.eye} · 要价 ${fmtM(m.ask)}/年</div>
+                </div>
+                <button class="btn sm primary" data-hire="${esc(m.id)}" ${team.scout ? 'title="请先与现任球探解约"' : ''}>聘请</button>
+              </div>
+            `;
+          }).join('') || '<div class="empty small">市场暂无待业球探，点右上角刷新。</div>'}
+        </div>
+      </div>
+    </div>
+  `;
+
+  root.onclick = (e) => {
+    const hire = e.target.closest('[data-hire]');
+    if (hire) { const r = Staff.hireStaff(state, hire.dataset.hire); toast(r.ok ? '聘请成功！' : r.msg, 3500); refresh(); return; }
+    const rel = e.target.closest('[data-release]');
+    if (rel) { const r = Staff.releaseStaff(state, rel.dataset.release); toast(r.ok ? '已解约，现在可在下方市场聘请新人！' : r.msg, 3500); refresh(); return; }
+    const ren = e.target.closest('[data-renew]');
+    if (ren) { const r = Staff.renewStaff(state, ren.dataset.renew); toast(r.ok ? '续约成功！' : r.msg); refresh(); return; }
+    if (e.target.closest('[data-refresh-staff]')) { Staff.refreshStaffMarket(state, true); toast('已刷新职员市场'); refresh(); }
+  };
+}
+
 export function renderStatsStandings(ctx, root) {
   const { state, refresh } = ctx;
   const uid = state.userTeam;

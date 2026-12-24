@@ -1,7 +1,8 @@
-/* 2D Tactical Court Live Coaching View (integrates src/court/court.js + src/engine/sim.js). */
+/* 2D Tactical Court Live Coaching View (FC-style Full-Court 2D Broadcast + Live 24s Clock + Subs). */
 import { esc, pName, tName, tShort, logoImg, toast } from './dom.js';
 import { Sim } from '../engine/sim.js';
 import { League } from '../engine/league.js';
+import { Profile } from '../engine/profile.js';
 import { Court } from '../court/court.js';
 
 function fmtClock(sec) {
@@ -27,7 +28,7 @@ function describeEvent(ev, pmap) {
 }
 
 export function mountLiveView(ctx, root, spec) {
-  const { state, refresh, goTab } = ctx;
+  const { state, goTab } = ctx;
   const uid = state.userTeam;
 
   let homeAbbr; let awayAbbr;
@@ -43,12 +44,12 @@ export function mountLiveView(ctx, root, spec) {
   if (!session) { toast('无法创建比赛会话'); goTab('dashboard'); return; }
 
   const pmap = {};
-  state.players.forEach((p) => { pmap[p.id] = p; });
+  state.players.forEach((p) => { Profile.ensureProfile(p); pmap[p.id] = p; });
   const hTeam = state.teams[homeAbbr];
   const aTeam = state.teams[awayAbbr];
   const userSide = homeAbbr === uid ? 'home' : awayAbbr === uid ? 'away' : null;
 
-  let speed = 2;
+  let speed = 1.5;
   let paused = false;
   let committed = false;
   let destroyed = false;
@@ -59,17 +60,20 @@ export function mountLiveView(ctx, root, spec) {
       <div class="row" style="gap:10px">
         ${logoImg(awayAbbr, 36)}
         <div>
-          <div class="small muted">${esc(tName(awayAbbr))} (客)</div>
+          <div class="small muted">◀ 攻向左筐 · ${esc(tName(awayAbbr))} (客)</div>
           <div class="sc" id="liveAwaySc">0</div>
         </div>
       </div>
       <div class="q">
-        <div class="clockbadge" id="liveClock">Q1 · 12:00</div>
-        <div class="tiny muted" id="livePhase" style="margin-top:4px">${spec.kind === 'playoff' ? '季后赛临场执教' : '常规赛临场执教'}</div>
+        <div class="row" style="justify-content:center;gap:6px">
+          <span class="clockbadge" id="liveClock">Q1 · 12:00</span>
+          <span class="shotbadge" id="liveShotClock">24s</span>
+        </div>
+        <div class="tiny muted" id="livePhase" style="margin-top:4px">${spec.kind === 'playoff' ? '季后赛 · FC 2D 战术视角' : '常规赛 · FC 2D 战术视角'}</div>
       </div>
       <div class="row" style="gap:10px">
         <div class="right">
-          <div class="small muted">${esc(tName(homeAbbr))} (主)</div>
+          <div class="small muted">${esc(tName(homeAbbr))} (主) · 攻向右筐 ▶</div>
           <div class="sc" id="liveHomeSc">0</div>
         </div>
         ${logoImg(homeAbbr, 36)}
@@ -84,24 +88,26 @@ export function mountLiveView(ctx, root, spec) {
             <div class="row wrap">
               <button class="btn sm primary" id="btnLivePause">暂停</button>
               <button class="btn sm" data-spd="1">1x</button>
-              <button class="btn sm primary" data-spd="2">2x</button>
+              <button class="btn sm primary" data-spd="1.5">1.5x</button>
+              <button class="btn sm" data-spd="2.5">2.5x</button>
               <button class="btn sm" data-spd="4">4x</button>
               ${userSide ? `<button class="btn sm info" id="btnLiveTimeout">⏸ 叫暂停 (<span id="toLeft">${session.timeoutsLeft(uid)}</span>)</button>` : ''}
-              <button class="btn sm ghost" id="btnLiveSound">🔊 音效</button>
-              <button class="btn sm ghost" id="btnLiveTac">📐 战术线</button>
+              <button class="btn sm info" id="btnLiveTac">📐 战术网:开</button>
+              <button class="btn sm ghost" id="btnLiveShots">🎯 投篮热图</button>
+              <button class="btn sm ghost" id="btnLiveSound">🔇 音效关</button>
             </div>
             <div class="row">
               <button class="btn sm ok" id="btnLiveFinish">直接跳至终场</button>
               <button class="btn sm ghost" id="btnLiveExit">退出返回</button>
             </div>
           </div>
-          ${userSide ? `
-            <div class="row wrap tiny muted" style="margin-top:10px;gap:8px">
-              <span>我队在场阵容：</span>
-              <span id="liveOnCourt"></span>
+          <div class="row wrap tiny muted" style="margin-top:10px;gap:10px">
+            <span id="liveSpacingTag">空间分析中...</span>
+            ${userSide ? `
+              <span>· 我队在场：<b id="liveOnCourt" style="color:var(--fg)"></b></span>
               <label style="margin-left:auto"><input type="checkbox" id="chkAutoSub" checked /> 自动轮换</label>
-            </div>
-          ` : ''}
+            ` : ''}
+          </div>
         </div>
       </div>
 
@@ -120,19 +126,38 @@ export function mountLiveView(ctx, root, spec) {
   });
   Court.setSpeed(speed);
   Court.setPaused(false);
+  Court.setTacticsVisible(true);
   Court.setSound(false);
 
-  const updateHud = () => {
+  let shotChartOn = false;
+
+  const updateClocks = (gameSec, shotSec) => {
+    const clk = root.querySelector('#liveClock');
+    const sc = root.querySelector('#liveShotClock');
+    if (clk) clk.textContent = `${session.quarter > 4 ? `OT${session.quarter - 4}` : `Q${Math.max(1, session.quarter)}`} · ${fmtClock(gameSec)}`;
+    if (sc && shotSec != null) sc.textContent = `${shotSec}s`;
+  };
+
+  const updateHud = (offSide = null) => {
     const hSc = root.querySelector('#liveHomeSc');
     const aSc = root.querySelector('#liveAwaySc');
-    const clk = root.querySelector('#liveClock');
     if (hSc) hSc.textContent = String(session.score[homeAbbr] || 0);
     if (aSc) aSc.textContent = String(session.score[awayAbbr] || 0);
-    if (clk) clk.textContent = `${session.quarter > 4 ? `OT${session.quarter - 4}` : `Q${Math.max(1, session.quarter)}`} · ${fmtClock(session.clock)}`;
+    updateClocks(session.clock, null);
+
     const oc = session.onCourt();
     if (userSide) {
       const ocEl = root.querySelector('#liveOnCourt');
       if (ocEl) ocEl.textContent = (oc[uid] || []).map((id) => pName(pmap[id])).join(' · ');
+    }
+    if (offSide) {
+      const offAbbr = offSide === 'home' ? homeAbbr : awayAbbr;
+      const offFive = (oc[offAbbr] || []).map((id) => pmap[id]).filter(Boolean);
+      const sp = Profile.computeSpacing(offFive);
+      const spEl = root.querySelector('#liveSpacingTag');
+      if (spEl) {
+        spEl.innerHTML = `${offSide === 'home' ? '▶ 主队进攻' : '◀ 客队进攻'} · 进攻空间 <span class="pill ${esc(sp.pill)}">${esc(sp.label)}</span>（青圈=外线射手拉空间）`;
+      }
     }
     const boxEl = root.querySelector('#liveBoxMini');
     if (boxEl) {
@@ -156,10 +181,10 @@ export function mountLiveView(ctx, root, spec) {
       if (!spec.series.done) League.applySeriesResult(state, spec.series, res);
     } else if (!spec.game.played) {
       League.applyResult(state, spec.game, res);
-      // Finish remaining games scheduled on the same day so the calendar advances cleanly
       League.simDayGames(state);
     }
     updateHud();
+    ctx.scheduleAutoSave(true);
     const finBtn = root.querySelector('#btnLiveFinish');
     if (finBtn) finBtn.disabled = true;
     const ph = root.querySelector('#livePhase');
@@ -179,13 +204,15 @@ export function mountLiveView(ctx, root, spec) {
       const step = session.stepOne();
       if (!step) break;
       const oc = session.onCourt();
-      Court.setLineups({ home: oc[homeAbbr], away: oc[awayAbbr] }, pmap, null, step === 'start');
-      Court.setHot(session.hot);
-      updateHud();
+      const ev = session.events.length > lastEvIdx ? session.events[session.events.length - 1] : null;
+      const offSide = ev ? (ev.team === homeAbbr ? 'home' : 'away') : 'home';
 
-      if (step === 'pos' && session.events.length > lastEvIdx) {
-        const ev = session.events[session.events.length - 1];
+      Court.setLineups({ home: oc[homeAbbr], away: oc[awayAbbr] }, pmap, offSide, step === 'start');
+      Court.setHot(session.hot);
+
+      if (step === 'pos' && ev) {
         lastEvIdx = session.events.length;
+        updateHud(offSide);
         const pbp = root.querySelector('#livePbp');
         if (pbp) {
           const line = document.createElement('div');
@@ -193,10 +220,13 @@ export function mountLiveView(ctx, root, spec) {
           line.textContent = describeEvent(ev, pmap);
           pbp.prepend(line);
         }
-        await Court.showEvent(ev, {
-          onScore: () => updateHud(),
+        // Pass all 4 required args: (ev, players, offSide, hooks) so home attacks right & away attacks left!
+        await Court.showEvent(ev, pmap, offSide, {
+          onResolve: () => updateHud(offSide),
+          onClock: (gameSec, shotSec) => updateClocks(gameSec, shotSec),
         });
       } else {
+        updateHud(offSide);
         await new Promise((r) => setTimeout(r, 180));
       }
     }
@@ -238,7 +268,13 @@ export function mountLiveView(ctx, root, spec) {
   tacBtn.onclick = () => {
     const on = !Court.isTacticsVisible();
     Court.setTacticsVisible(on);
-    tacBtn.textContent = on ? '📐 战术线开' : '📐 战术线关';
+    tacBtn.textContent = on ? '📐 战术网:开' : '📐 战术网:关';
+  };
+  const shotsBtn = root.querySelector('#btnLiveShots');
+  shotsBtn.onclick = () => {
+    shotChartOn = !shotChartOn;
+    Court.setShotChart(shotChartOn);
+    shotsBtn.classList.toggle('info', shotChartOn);
   };
   const autoSubChk = root.querySelector('#chkAutoSub');
   if (autoSubChk) {

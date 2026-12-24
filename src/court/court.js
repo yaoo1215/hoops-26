@@ -323,6 +323,7 @@ const root = typeof window !== 'undefined' ? window : globalThis;
         <line x1="${W - 50}" y1="222" x2="${W - 50}" y2="278" stroke="#c8d8ef" stroke-width="4" stroke-linecap="round" stroke-opacity="0.72"/>
       </g>
       <g id="ct-shots" style="display:${showShots ? '' : 'none'}"></g>
+      <g id="ct-spacing"></g>
       <g id="ct-tactics" style="display:${showTactics ? '' : 'none'}"></g>
       <g id="ct-fx"></g>
       <g id="ct-players"></g>
@@ -449,14 +450,17 @@ const root = typeof window !== 'undefined' ? window : globalThis;
     const g = document.createElementNS(NS, 'g');
     g.setAttribute('data-pid', id);
     const pal = side === 'home' ? matchPalette.home : matchPalette.away;
-    const num = (p.num || p.pos || '').toString().slice(0, 3);
+    const num = (p.jersey || p.num || p.pos || '').toString().slice(0, 3);
     const label = shortLabel(p.name);
+    const isSpacer = (p.three || 0) >= 76 && ((p.tendency && p.tendency.three >= 24) || p.offRole === 'stretchBig' || p.offRole === 'moreyShooter' || p.offRole === 'threeAndD');
     g.innerHTML = `
       <ellipse cx="0" cy="11" rx="12" ry="5" fill="#000000" fill-opacity="0.38"/>
-      <circle class="ct-ring-hot" r="20" fill="none" stroke="#ff6b35" stroke-width="2" stroke-dasharray="4 3" opacity="0"/>
-      <circle class="ct-ring-ball" r="18.5" fill="none" stroke="#ffd27a" stroke-width="2.2" opacity="0"/>
-      <circle class="ct-body" r="14" fill="${pal.fill}" stroke="${pal.stroke}" stroke-width="${pal.stroke === '#ffffff' ? '2' : '2.6'}" stroke-opacity="0.95" filter="url(#ct-shadow)"/>
-      <text text-anchor="middle" y="4" font-size="10.5" font-weight="800" fill="${pal.text}">${num}</text>
+      <polygon class="ct-dir" points="18,0 11,-5 11,5" fill="${pal.stroke}" fill-opacity="0.72"/>
+      <circle class="ct-ring-spacer" r="17" fill="none" stroke="#2fb5ff" stroke-width="1.3" stroke-dasharray="3 3" opacity="${isSpacer ? '0.45' : '0'}"/>
+      <circle class="ct-ring-hot" r="20.5" fill="none" stroke="#ff6b35" stroke-width="2" stroke-dasharray="4 3" opacity="0"/>
+      <circle class="ct-ring-ball" r="19" fill="none" stroke="#ffd27a" stroke-width="2.4" opacity="0"/>
+      <circle class="ct-body" r="13.5" fill="${pal.fill}" stroke="${pal.stroke}" stroke-width="${pal.stroke === '#ffffff' ? '2' : '2.6'}" stroke-opacity="0.95" filter="url(#ct-shadow)"/>
+      <text text-anchor="middle" y="4" font-size="10" font-weight="800" fill="${pal.text}">${num}</text>
       ${label ? `<text class="ct-lbl" text-anchor="middle" y="25" font-size="9.5" font-weight="700" fill="#dce7f7" stroke="#080c12" stroke-width="2.6" paint-order="stroke">${label}</text>` : ''}`;
     el.querySelector('#ct-players').appendChild(g);
     return g;
@@ -758,22 +762,31 @@ const root = typeof window !== 'undefined' ? window : globalThis;
       return [clamp(tx, 26, W - 26), clamp(ty, 26, H - 26)];
     }
 
-    // Off-ball help-side sag (more sag on weak side, stays in passing lane)
+    // Off-ball defensive gravity: respect real shooters outside the 3PT arc, sag deep off non-shooters!
+    const manMeta = state.pmap[p.mark] || {};
+    const manThree = manMeta.three != null ? manMeta.three : 70;
+    const manT3 = manMeta.tendency ? manMeta.tendency.three : 25;
+    const isShooter = manThree >= 76 && manT3 >= 24;
+    const isNonShooter = manThree < 60 || manT3 <= 9 || manMeta.offRole === 'blueCenter';
+
     const ballSide = state.ball.y < 250 ? -1 : 1;
     const weak = (man.y < 250 ? -1 : 1) !== ballSide;
-    const sag = weak ? 0.44 : 0.24;
+    // Shooters force defenders to stay glued near the 3PT arc; non-shooters let defenders camp in the paint!
+    const sag = isShooter ? (weak ? 0.18 : 0.10) : isNonShooter ? 0.65 : (weak ? 0.42 : 0.24);
+    const maxGap = isShooter ? 50 : isNonShooter ? 188 : 118;
     let tx = man.x + (hx - man.x) * sag;
     let ty = man.y + (hy - man.y) * sag;
     const gap = dist2(tx, ty, man.x, man.y);
-    if (gap > 118) {
-      tx = man.x + (tx - man.x) * (118 / gap);
-      ty = man.y + (ty - man.y) * (118 / gap);
+    if (gap > maxGap) {
+      tx = man.x + (tx - man.x) * (maxGap / gap);
+      ty = man.y + (ty - man.y) * (maxGap / gap);
     }
+    const minRim = isNonShooter ? 48 : 64;
     const rimD = dist2(tx, ty, hx, hy);
-    if (rimD < 64) {
+    if (rimD < minRim) {
       const a = Math.atan2(ty - hy, tx - hx);
-      tx = hx + Math.cos(a) * 64;
-      ty = hy + Math.sin(a) * 64;
+      tx = hx + Math.cos(a) * minRim;
+      ty = hy + Math.sin(a) * minRim;
     }
     return [clamp(tx, 26, W - 26), clamp(ty, 26, H - 26)];
   }
@@ -874,14 +887,31 @@ const root = typeof window !== 'undefined' ? window : globalThis;
       }
     }
 
-    // 4) Render players + rings
+    // 4) Render players + FC-style directional facing cones + rings
     for (const id of ids) {
       const p = state.pos[id];
       if (!p.node) continue;
-      const moving = Math.hypot(p.vx, p.vy) > 12;
+      const spdNow = Math.hypot(p.vx, p.vy);
+      const moving = spdNow > 12;
       const wob = moving ? 0 : Math.sin(simTime * 2.4 + p.ph) * 1.4;
       const bob = moving ? 0 : Math.cos(simTime * 2.0 + p.ph * 1.3) * 1.2;
       p.node.setAttribute('transform', `translate(${(p.x + wob).toFixed(1)},${(p.y + bob).toFixed(1)})`);
+
+      const dirEl = p.node.querySelector('.ct-dir');
+      if (dirEl) {
+        let ang;
+        if (moving) ang = Math.atan2(p.vy, p.vx);
+        else if (p.side === state.off) ang = Math.atan2(hy - p.y, hx - p.x);
+        else ang = Math.atan2(state.ball.y - p.y, state.ball.x - p.x);
+        dirEl.setAttribute('transform', `rotate(${(ang * 180 / Math.PI).toFixed(1)})`);
+      }
+
+      const spRing = p.node.querySelector('.ct-ring-spacer');
+      if (spRing) {
+        const metaP = state.pmap[id] || {};
+        const isSp = (metaP.three || 0) >= 76 && ((metaP.tendency && metaP.tendency.three >= 24) || metaP.offRole === 'stretchBig');
+        spRing.setAttribute('opacity', (showTactics && p.side === state.off && isSp) ? '0.52' : '0');
+      }
 
       const hasBall = state.ball.holder === id;
       const br = p.node.querySelector('.ct-ring-ball');
@@ -891,6 +921,33 @@ const root = typeof window !== 'undefined' ? window : globalThis;
         const isHot = (state.hot[id] || 0) >= 2;
         hr.setAttribute('opacity', isHot ? (0.62 + 0.28 * Math.sin(simTime * 5)).toFixed(2) : '0');
         if (isHot) hr.setAttribute('transform', `rotate(${(simTime * 60) % 360})`);
+      }
+    }
+
+    // 4b) FC-style live tactical spacing web & passing lanes
+    const spLayer = svg && svg.querySelector('#ct-spacing');
+    if (spLayer) {
+      if (!showTactics || state.defMode === 'tip' || state.defMode === 'ft') {
+        if (spLayer.childNodes.length) spLayer.innerHTML = '';
+      } else {
+        const offIds = playersOn(state.off);
+        const pts = offIds.map((id) => state.pos[id]).filter(Boolean);
+        if (pts.length >= 3) {
+          const cx = pts.reduce((a, q) => a + q.x, 0) / pts.length;
+          const cy = pts.reduce((a, q) => a + q.y, 0) / pts.length;
+          const ordered = pts.slice().sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
+          const polyPts = ordered.map((q) => `${q.x.toFixed(0)},${q.y.toFixed(0)}`).join(' ');
+          const offCol = state.off === 'home' ? matchPalette.home.fill : matchPalette.away.fill;
+          let lanes = '';
+          const holder = state.ball.holder && state.pos[state.ball.holder];
+          if (holder && holder.side === state.off) {
+            for (const q of pts) {
+              if (q === holder) continue;
+              lanes += `<line x1="${holder.x.toFixed(0)}" y1="${holder.y.toFixed(0)}" x2="${q.x.toFixed(0)}" y2="${q.y.toFixed(0)}" stroke="${offCol}" stroke-opacity="0.22" stroke-width="1.3" stroke-dasharray="4 5"/>`;
+            }
+          }
+          spLayer.innerHTML = `<polygon points="${polyPts}" fill="${offCol}" fill-opacity="0.06" stroke="${offCol}" stroke-opacity="0.24" stroke-width="1.4"/>${lanes}`;
+        }
       }
     }
 
@@ -993,17 +1050,37 @@ const root = typeof window !== 'undefined' ? window : globalThis;
   }
 
   function spaceOthers(offSide, idsToPlace, sideBias = 1) {
-    // Spread non-primary teammates cleanly across corners & weak-side wing (5-out / NBA spacing)
-    const slots = [
-      [42, -214 * sideBias],   // strong/weak corner
-      [42, 214 * sideBias],    // opposite corner
-      [196, -182 * sideBias],  // weak wing 3
-      [252, -108 * sideBias],  // slot 3
-      [54, -84 * sideBias],    // dunker spot
+    // Role-aware NBA floor spacing:
+    // - Shooters & Stretch Bigs space explicitly OUTSIDE the 3-point arc (corners/wings/slots)
+    // - Blue-collar / non-shooting centers sit in the Dunker Spot near the baseline/rim
+    // - Mid-range specialists occupy the elbows
+    const threeSlots = [
+      [44, -218 * sideBias],   // weak-side corner 3 (outside y=44/456)
+      [44, 218 * sideBias],    // strong-side corner 3
+      [182, -182 * sideBias],  // weak wing 3 (clearly behind r=225 arc)
+      [252, -96 * sideBias],   // top slot 3
+      [182, 182 * sideBias],   // strong wing 3
     ];
-    idsToPlace.forEach((id, i) => {
-      const s = slots[i % slots.length];
-      goPt(id, offSide, s[0], s[1], 1.0);
+    const dunkerSlots = [
+      [56, -82 * sideBias],
+      [56, 82 * sideBias],
+    ];
+    const midSlots = [
+      [152, -104 * sideBias],
+      [152, 104 * sideBias],
+    ];
+    let tIdx = 0; let dIdx = 0; let mIdx = 0;
+    idsToPlace.forEach((id) => {
+      const metaP = state.pmap[id] || {};
+      const t3 = metaP.tendency ? metaP.tendency.three : 25;
+      const isBlueBig = metaP.offRole === 'blueCenter' || ((metaP.three || 65) < 58 && (metaP.pos === 'C' || metaP.pos === 'PF'));
+      const isMid = metaP.offRole === 'midMaster';
+      let s;
+      if (isBlueBig && dIdx < dunkerSlots.length) s = dunkerSlots[dIdx++];
+      else if (isMid && mIdx < midSlots.length) s = midSlots[mIdx++];
+      else if (t3 <= 10 && dIdx < dunkerSlots.length) s = dunkerSlots[dIdx++];
+      else s = threeSlots[tIdx++ % threeSlots.length];
+      goPt(id, offSide, s[0], s[1], 1.05);
     });
   }
 

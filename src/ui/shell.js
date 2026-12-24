@@ -10,6 +10,7 @@ export const NAV_ITEMS = [
   ['owner', '老板办公室'],
   ['feed', '联盟动态'],
   ['roster', '阵容与战术'],
+  ['staff', '制服组'],
   ['trade', '交易谈判'],
   ['draft', '选秀大厅'],
   ['fa', '自由市场'],
@@ -135,6 +136,7 @@ export async function showSaveMenuModal(ctx) {
     if (sv) {
       const slot = Number(sv.dataset.svSave);
       ctx.activeSlot = slot;
+      try { localStorage.setItem('hoops_ng_active_slot', String(slot)); } catch { /* ignore */ }
       const r = await StateStore.saveSlot(slot, ctx.state);
       toast(r.ok ? `已保存到槽位 ${slot}` : r.msg);
       showSaveMenuModal(ctx);
@@ -146,7 +148,8 @@ export async function showSaveMenuModal(ctx) {
       const r = await StateStore.loadSlot(slot);
       if (!r.ok) { toast(r.msg); return; }
       ctx.activeSlot = slot;
-      ctx.setState(r.state);
+      try { localStorage.setItem('hoops_ng_active_slot', String(slot)); } catch { /* ignore */ }
+      ctx.setState(r.state, { skipSave: true });
       closeModal(true);
       toast(`已读取槽位 ${slot} 存档`);
       return;
